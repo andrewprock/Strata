@@ -1258,7 +1258,7 @@ static bool s26_tsum_on() {
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
 template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
-__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : (ROWS == 4 ? 2 : 1)))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
@@ -1405,6 +1405,32 @@ bool q8_0_rows1(int n_in, int n_out) {
     }
 }
 
+
+// S27 stage-2 screen knobs (lab, default off - the adopted path is byte-identical without them):
+// STRATA_Q8_ROWS = 2 or 4: rows per block for the Q8_0 multi-column kernel on the rows1 path. Each
+//   row keeps its own partials and cross-warp reduction (the rows1 property), so the outputs stay
+//   bitwise the ROWS=1 kernel's; more rows per block amortize the block's activation reads (every
+//   block re-reads the activation columns from L2, so shapes with many outputs pay it n_out times).
+//   ROWS=4 is capped at NCOLS <= 4 (tmp[NCOLS][ROWS] plus the TSUM v[P] registers).
+// STRATA_Q8_NW = 1, 2 or 8: warps per block (default 4). This changes the per-thread block order
+//   (kbx = tid / T steps by BPI which scales with NW), so the outputs are only float-equal - screen
+//   arms, never a default without a fresh bitwise-parity route.
+static int q8_rows_env() {
+    static const int r = [] {
+        const char* v = std::getenv("STRATA_Q8_ROWS");
+        const int n = v ? std::atoi(v) : 0;
+        return (n == 2 || n == 4) ? n : 0;
+    }();
+    return r;
+}
+static int q8_nw_env() {
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_Q8_NW");
+        const int k = v ? std::atoi(v) : 0;
+        return (k == 1 || k == 2 || k == 8) ? k : 0;
+    }();
+    return n;
+}
 // ---- B6 STRATA_B6_MMVQ_ROWS (lab, opt-in): the exact multi-column layout with each column's activation fragment
 // loaded ONCE per weight block and reused across ROWS rows of the block (the default kernel reloads it for every row
 // it applies it to, and the K-quant scales once per column).  A thread keeps the same blocks (kbx = tid / T, stride
@@ -1674,6 +1700,15 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+// S27 helper: one rows1-style launch with explicit NW/ROWS template constants (the screen's
+// compile-time dispatch; the runtime envs pick the arm, the switch below instantiates it).
+template<typename F, int NCOLS, int NW, int ROWS>
+void launch_multi_rows1(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    const dim3 threads(WARP, NW);
+    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, (const typename F::Block*) nullptr, (float*) nullptr);
+    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, (const typename F::Block*) nullptr, (float*) nullptr);
+}
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1700,6 +1735,24 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+        // S27 stage-2 screen: STRATA_Q8_ROWS / STRATA_Q8_NW overrides (lab, default off). ROWS
+        // keeps the bitwise rows1 property; NW is float-equal only (see q8_rows_env above).
+        // No NW x ROWS cross arms: an NW arm runs at ROWS=1, a ROWS arm at NW=WARPS.
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const int rr = q8_rows_env(), nw = q8_nw_env();
+            if (rr == 2 || rr == 4 || nw == 1 || nw == 2 || nw == 8) {
+                if (nw == 0 || nw == WARPS) {
+                    if (rr == 2) { launch_multi_rows1<F, NCOLS, WARPS, 2>(w, x, y, n_in, n_out, s); return; }
+                    if constexpr (NCOLS <= 4) {
+                        if (rr == 4) { launch_multi_rows1<F, NCOLS, WARPS, 4>(w, x, y, n_in, n_out, s); return; }
+                    }
+                } else if (rr == 0 || rr == 1) {
+                    if (nw == 1) { launch_multi_rows1<F, NCOLS, 1, 1>(w, x, y, n_in, n_out, s); return; }
+                    if (nw == 2) { launch_multi_rows1<F, NCOLS, 2, 1>(w, x, y, n_in, n_out, s); return; }
+                    if (nw == 8) { launch_multi_rows1<F, NCOLS, 8, 1>(w, x, y, n_in, n_out, s); return; }
+                }
+            }
+        }
         if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         return;

@@ -23,7 +23,9 @@ below as it is measured, same discipline as the migration doc's experiments.
   routing path (`STRATA_ROUTE_WINDOW_NATIVE=1`, one `route_multi` per window instead of n
   per-token `moe_route` launches). Chat screen dead even (decode 100.0/99.8, 68.7/68.6,
   71.8/71.9, 73.4/73.3); per-token routing was never the bottleneck at T<=8. Disposition
-  pending: keep merged as a clean opt-in fix, decide at adoption time.
+  CLOSED (11-29): keep merged as a clean opt-in fix, off by default - no measured benefit at any
+  width, and a default flip would carry churn without a number; revisit only if routing ever
+  becomes a per-window cost again (e.g. a much wider default window).
 - Closed: EXPDEC (idea 11), the AMD EXP_MODE layouts (idea 12), `STRATA_Q8_PACKED` (no effect on
   gfx1030), `STRATA_SELECT_SIMT` (tie - keep 1), DFlash2 (measured slower than MTP twice
   upstream; the daily drafts with the MTP head).
@@ -423,4 +425,126 @@ Incident for the record: during the direct check a script bug (`json.dump` to th
 briefly overwrote both profile files (08:09, after the tier A/B had finished). Both restored the
 same morning - `git checkout` for the shipped one, a re-run of `make_profile_mix.py` for the traced
 one - and the hit check re-run on the restored files. No engine state beyond the two profile files
+
 was touched.
+
+## Stage-2 gate re-run (2026-11-29): the dense/head share arithmetic under the adopted stack - gate PASSES
+
+The conditional the 11-26 TSUM adoption set: re-measure the dense/head share with rows1+TSUM+PCS live
+before deciding stage 2. Procedure: daily config + `STRATA_DECODE_TIMING=1` (pass 1) and +
+`STRATA_VERIFY_PROFILE=1` (pass 2), server stopped, one 32k prompt (regular-32k.txt),
+384-token temperature-0 decode, two requests per boot; scripts `/tmp/dt-run.sh`, `/tmp/dt-run2.sh`;
+log lines in `~/engines/logs/daily-engine.log` ("strata decode timing" / "strata decode GPU stages").
+The GPU-stage profile (kProfPer stages, GDN/QSA split, `Verifier::profile_report`, verify.cpp:3222)
+is the precise attribution tool - use it instead of the old VRAM-hits arithmetic (that counter is a
+COUNT of hit groups per layer-window, not milliseconds; the idea-9 "20.38 ms" reading conflated them).
+
+Production window (pass 1, warm request 2): 98 windows, 3.92 tokens/window, 36.88 ms/window
+(~106 tok/s at 32k) = GPU-reach wait 27.32 + per-layer host 2.59 + draft 4.00 + commit/emit 0.51.
+Adapt wait 0.10, swaps 13.3/window, hit rate 95.5%. The window is ~2x wider than the idea-9
+snapshot's 1.85 tokens/window (that snapshot was an early chat decode; do not compare absolutes).
+
+GPU-stage profile (pass 2, warm request, 37.54 ms summed, avg T 4.27):
+  routed expert kernels ("VRAM hits"): 9.62 ms/window (7.28 GDN + 2.34 QSA; ~40.7 hit groups per
+    layer-window, ~4.9 us each - consistent with the EXPDEC micro-bench)
+  DENSE/HEAD Q8_0 slice: ~10-12 ms/window - q8+qkv gemv 2.98 + GDN out-proj 1.88 + QSA q+q-idx 1.43
+    + QSA q8 kv 0.15 + QSA out-proj 0.63 + head 1.87 + shared+quant 2.36 (includes quantize and the
+    HC down/up GEMVs) + the GDN gate GEMV (~1.7, not separately stamped)
+  GDN scan (conv/ab/z/rec): 3.50; attention+scores+topk+kv: ~3.1; plan+bell 4.74 (host gaps on the
+    GPU timeline); waits/copy/combine ~2.7
+Caveat: prof_on_ disables fuse_rows/sh_fork/fuse_ab, so waits inflate; the dense GEMV stages
+themselves are not fused paths and cross-check against the micro-bench (36 layers x 71.3 us c4
+qkv = 2.57 ms vs stage 2.98; head 1.62 vs 1.87).
+
+Micro-bench re-run under the adopted flags (q8_gemv_bench --bw 672 --iters 50, cols 1-8,
+STRATA_NO_MMVQ_ROWS2=1 STRATA_TSUM=1, /tmp/q8bench-adopted.log; flags verified active by an
+on/off A/B - e.g. QSA k/v c4 6.6 -> 5.2 us, HC down 9.9 -> 7.1):
+  the widths the engine actually runs are c=4-5 (avg T 4.27). There: GDN qkv 58%, QSA q 60%,
+  head 62-63%, GDN gate 54%, out 53% of the 672 GB/s peak; small shapes latency-bound (QSA k/v 42%,
+  shared 39-47%, HC up 21-31%); HC down 73-80% (the card CAN run these kernels near 80%+ when the
+  shape is right). Every big shape still loses 10-25% GB/s from c=1 to c=6-8.
+  vs gfx12's demonstrated 83-84% on the same kernel family.
+
+Arithmetic: the dense/head slice is ~27-32% of the production window (10-12 of 36.9 ms) and runs at
+~53-60% of peak. Closing HALF the gap to gfx12's 83-84% saves ~2-3 ms/window = +4-5% TG; closing it
+fully is +8-10%. Both clear the +/-3-4% TG noise bar. VERDICT: the gate PASSES - stage 2 phase 1
+(the bench-first variant screen) is justified.
+Concrete targets the screen should hit first:
+  - the head 2560->248320 (675 MB, 1.6-2.4 ms/window, ONE kernel): collapses 64% (c2) -> 62% (c4)
+    -> 50% (c6) -> 41% (c8). Likely a grid/occupancy artifact of packing columns per block; a
+    variant that keeps the grid wide at high c is worth ~+1-2% TG alone.
+  - the wide-column falloff on every big shape (qkv/gate/out/q): the T=4-threads-per-32-byte-block
+    and activation staging knobs aim exactly there.
+Provenance: /tmp/dt-{cfg,cfg2,body,out-*}.json, /tmp/dt-server{,2}.log, /tmp/q8bench-adopted.log
+(ephemeral); the "GPU stages" lines are quoted in full in the daily-engine log of 11-29.
+
+## Stage-2 phase 1, the bench-first variant screen (2026-11-29): no adoptable knob at the operating mix - stage 2 CLOSED
+
+Knobs implemented as lab envs in `native_mmvq.cu`, default off (the adopted path is byte-identical
+without them; the `launch_bounds` change only touches the new ROWS=4 instantiation):
+- `STRATA_Q8_ROWS=2|4`: rows per block on the Q8_0 rows1 path. Bitwise-safe - each row keeps its own
+  partials and cross-warp reduction (the rows1 property), so a column stays bitwise the single-column
+  call. ROWS=4 is capped at NCOLS<=4 (tmp[NCOLS][ROWS] plus the TSUM v[P] registers).
+- `STRATA_Q8_NW=1|2|8`: warps per block (default 4). Changes the per-thread block order (kbx = tid/T
+  steps by BPI, which scales with NW), so outputs are only float-equal - screen arms, never a default
+  without a fresh parity route. No NW x ROWS cross arms were built.
+- `q8_gemv_bench --parity` (new): per shape and column count, every column is re-run through the
+  single-column call and memcmp'd - the multi-column invariant under any arm. 70/70 identical on
+  base, r2 and r4. The NW arms fail it by construction and were screened without it.
+- The checklist's activation-staging knob was dropped without a build: within one block-iteration
+  each activation block is read by exactly one thread-group (T=4 threads split the 32-byte block),
+  so there is no intra-block reuse to stage - the reuse is across blocks, which is what ROWS amortizes.
+
+Protocol: two passes per arm (pass 1 warms clocks, discarded - a cold first shape reads ~25% fast:
+qkv c1 70.6 us warm-up-pass vs 54.2 us right after an idle gap), `--bw 672 --iters 50 --cols
+1,2,...,8` (note: `--cols 1-8` parses as {1}; ints() splits on commas). One run per arm, so deltas
+under ~2% are noise; the c>=6 deltas are far above it. Scripts `/tmp/q8screen.sh`, `/tmp/q8join.py`
+(rescued to bench/scripts/).
+
+Results (us at each c; delta vs the adopted base arm; base = rows1+TSUM, 672 GB/s peak):
+
+GDN qkv 2560->10240: base 70.1/70.6/71.2/73.1/78.8/86.5/94.0 (c2..c8, 59->44%)
+  r2: -1.1/-1.6/-1.7/-1.2/+3.2/+7.2/+8.5%   nw1: -2.7/-2.7/-2.2/-0.8/+5.1/+12.0/+14.9%
+  nw2: -0.7/-0.7/-0.4/+1.1/+5.8/+11.1/+13.2%  nw8: +1.6/+2.1/-0.3/-8.3/-8.8/-11.0/-10.0%
+QSA q 2560->12288: base 82.4/83.0/83.5/85.8/92.9/102.3/111.2 (60->45%)
+  r2: -1.3/-1.4/-1.8/-1.2/+3.4/+7.7/+8.8%   nw1: -2.5/-2.2/-2.3/-0.7/+5.7/+12.4/+15.0%
+  nw2: -0.8/-0.6/-0.6/+0.9/+5.9/+11.5/+13.5%  nw8: +2.2/+2.5/-0.2/-8.6/-8.9/-10.9/-10.1%
+GDN gate 2560->6144: base 45.6..59.2 (54->42%): r2 -0.2..-1.7 then +1.4/+5.3/+6.6; nw1 -1.3..+0.2
+  then +3.8/+9.5/+13.7; nw2 +0.4..+1.1 then +5.0/+9.7/+11.8; nw8 +1.8/+1.5/-0.4 then -6..-10%
+GDN/QSA out 6144->2560: base 45.5..53.8 (55->46%): r2 -0.2..-2.4 (no win at any c); nw1 -8.4..-11.0
+  EVERYWHERE; nw2 -0.7..-3.7; nw8 +1.3..+0.8 c2-4 then -0.2..-1.5 (this shape wants wide blocks)
+QSA k/v 2560->512: base 4.8..5.9 (43->35%): r2 -6..-8.5%; nw1 -18..-21%; nw2 +2..+7%; nw8 -4..-11%
+HC down 10240->320: base 6.3..8.3 (82->62%): nw1 -69..-101% (320 blocks x 64 threads = 14% of a
+  wave - the grid needs wide blocks); nw2 -14..-29%; nw8 -6..-18%; r2 flat
+HC up 320->10240: every arm within 1% of base at every c (runs the small-K layout, not the rows1
+  path: n_in/DIV=10 < BPI=64)
+shared gate/up 2560->640: base 5.5..9.0 (48->29%): r2 wash; r4 +5.0/+1.6/0/+1.3/0/0/0; nw2
+  +10.9/+7.5/+9.1 (the one shape where narrow blocks win at low c); nw1/nw8 -2..-7%
+shared down 640->2560: all arms within 2% of base
+head 2560->248320 (1 copy, 675 MB): base 1578.9/1592.0/1612.0/1673.0/1900.4/2130.7/2397.6 (64->42%)
+  r2: -1.6/-1.6/-1.0/-0.4/+4.5/+6.1/+7.0%   nw1: -3.8/-3.4/-2.6/-0.1/+5.8/+9.8/+10.4%
+  nw2: -1.6/-1.7/-1.3/-0.3/+2.0/+4.9/+7.0%
+  r4: -2.3/-2.3/-1.6/-0.3/-0.2/-0.1/-0.0%
+
+What the numbers say (measured, not fitted): at c8 the big shapes all sit at a consistent ~2.1-2.3
+TB/s of ACTIVATION re-read traffic (each of the n_out blocks re-reads the c columns' 32-byte blocks
+from L2: n_out x c x (n_in/32) x 32 B), which is the wide-column falloff the gate section flagged -
+not a head grid/occupancy artifact (the head's grid is 248320 blocks; the falloff is the activation
+traffic growing with c while the weight stream stays fixed). ROWS and narrow NW both amortize or
+spread that traffic, hence their c>=6 wins; NW=8 goes the wrong way. At c2-5 the same shapes are
+NOT bandwidth-bound (act traffic 0.8-1.6 TB/s) and not latency-chain-bound (NW=8, one load round
+trip per thread, is neutral at c4) - the remaining 53-62%-of-peak is the cost of streaming 34-byte
+blocks with wave64 scheduling, which none of these knobs touches.
+
+Verdict: at the engine's operating mix the screen finds nothing to adopt. The daily runs `--spec 5`
+on the 16-row HIP build: spec windows are c<=6 and decode averages 3.92 tokens/window, so c2-5
+dominates and every arm is a wash there (the c6-8 wins land only on lookup windows and the wide
+tiers). Rough best case (r2 or nw1 gated to c>=6 on the wide shapes) is ~+0.1-0.3% TG - an order
+below the +/-3-4% noise bar. Stage 2 is CLOSED as diminishing returns at this operating point; the
+lab envs stay merged (default off) for anyone running lookup-heavy or wide-window configs, where
+nw1/r2 at c7-8 are worth +5-15% per kernel. Closing the campaign as adopted: staging gate (item 1)
++ rows1 + TSUM + no-PCIE-staging, ~+2.7% mean TG over the tiers. The remaining dense/head gap
+(~10-12 ms/window at 53-62% of peak) would need a different kernel architecture on RDNA2 (aligned
+weight repacking is the packed path, measured no-effect; cross-block activation reuse would need
+persistent blocks), not a knob - re-open only with new hardware evidence or a gfx12-class layout
+port.

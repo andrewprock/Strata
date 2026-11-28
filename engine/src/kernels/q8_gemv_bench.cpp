@@ -48,12 +48,14 @@ int main(int argc, char** argv) {
     int iters = 50;
     double bw = 0;
     bool packed = false;   // --packed: time the registered packed copies (STRATA_Q8_PACKED=1 path) and check bitwise
+    bool parity = false;   // --parity: every column of a multi-column call is bitwise the single-column call on it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cols" && i + 1 < argc) cols = ints(argv[++i]);
         else if (a == "--iters" && i + 1 < argc) iters = std::atoi(argv[++i]);
         else if (a == "--bw" && i + 1 < argc) bw = std::atof(argv[++i]);
         else if (a == "--packed") packed = true;
+        else if (a == "--parity") parity = true;
     }
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "props");
@@ -117,6 +119,23 @@ int main(int argc, char** argv) {
             const double us = 1000.0 * ms / iters, gbs = bytes / (us * 1e3);
             std::printf("  %d col%s: %8.1f us  %7.1f GB/s%s\n", c, c == 1 ? " " : "s", us, gbs,
                         bw > 0 ? (" = " + std::to_string((int) (100 * gbs / bw + 0.5)) + "% of bw").c_str() : "");
+            if (parity && c > 1) {   // S27: the multi-column invariant under any env arm (STRATA_Q8_ROWS/NW)
+                void* xq1 = nullptr;
+                ck(cudaMalloc(&xq1, K::native_q8_1_bytes(s.n_in, 1)), "xq1 alloc");
+                std::vector<float> ym((size_t) s.n_out * c), y1((size_t) s.n_out);
+                ck(cudaMemcpy(ym.data(), y, ym.size() * 4, cudaMemcpyDeviceToHost), "ym down");
+                bool same = true;
+                for (int j = 0; j < c && same; ++j) {
+                    ck(cudaMemsetAsync(y, 0, (size_t) s.n_out * 4, st), "memset y");
+                    K::native_quantize_q8_1(x + (size_t) j * s.n_in, xq1, s.n_in, 1, st);
+                    K::native_mmvq(8, w[0], xq1, y, s.n_in, s.n_out, 1, st);
+                    ck(cudaMemcpy(y1.data(), y, y1.size() * 4, cudaMemcpyDeviceToHost), "y1 down");
+                    same = std::memcmp(ym.data() + (size_t) j * s.n_out, y1.data(), (size_t) s.n_out * 4) == 0;
+                }
+                cudaFree(xq1);
+                std::printf("        parity vs single-column: %s\n", same ? "identical" : "DIFFERENT");
+                if (!same) { std::printf("q8_gemv_bench: parity failed\n"); return 1; }
+            }
             if (packed_here) {   // the same call now routes to the packed kernel; check it bitwise
                 ck(cudaMemsetAsync(y2, 0, (size_t) s.n_out * c * 4, st), "memset y2");
                 K::native_mmvq(8, w[0], xq, y2, s.n_in, s.n_out, c, st);
