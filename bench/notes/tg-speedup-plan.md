@@ -788,3 +788,167 @@ app-level, parked like adaptive MTP depth.
 Queue additions: cross-lane reduction DPP screen (bitwise-identical, cheap, touches the q8
 GEMV's hottest reduction); polynomial-exp softmax (parity-gated); LDS half2-packing where we
 stage through LDS. Everything else slots into the existing queue.
+
+## Static reads (2026-11-29): the five-minute checks and candidate 3's loop comparison
+
+Three reads from the revised queue, done without a build. Two close, one opens a lever.
+
+**GQA-paired QSA decode check: closed, no action.** `qsa_decode_attn.cu` already has the
+yue2 structure: `attn_chunk_body` is one block per KV head (`blockIdx.y = kvh`) and loads all
+G = 12 query heads of that head into `sq[G][HD]` shared memory (12 KB) before the cell loop,
+so each KV chunk read serves all 12 heads. No per-Q-head KV re-read. The 429 GB/s yue2
+measured on this same V620 is the shape Strata already runs; the headroom claim stands, but
+there is no structural fix to make - any gain would be ISA-level, like FA's own wins.
+
+**gr.cu dtype check: CONFIRMED emulated bf16 on a hot path.** Every accumulation in
+`gr.cu` (`gr_down_kernel`, `gr_gate_kernel`, `gr_inject_kernel`, the inject and mean passes)
+reads `uint16_t` weights and does a per-element `bf16_bits_to_f32` + scalar f32 multiply -
+the exact pattern yue2 measured at 29.9 GB/s vs fp16's 262 GB/s (~9x) on this silicon. The
+HC family is ~12% of PP, so the ceiling on that slice is real. Lever: convert the HC weights
+to f16 once at load and accumulate over f16 (or pair them through `v_dot2_f32_f16`).
+Numerics: bf16 has 8 mantissa bits and f16 has 10, so a bf16 value inside f16's range
+converts exactly, but f16's exponent range (6.1e-5 .. 65504) can overflow or flush values a
+bf16 weight holds - this is range-changing, not bit-identical, and so it needs the same
+quality gate as any default change. First step before any kernel work: a microbench of the
+gr_down shape (warp-per-row, 10240-wide reduction) in both dtypes, same binary, to confirm
+the 9x transfers to this access pattern; the router projection's ~104 GB/s stays attributed
+to small-launch latency until measured otherwise.
+
+**Candidate 3 (rows-abreast K walk): the port is redundant - Strata's loop is already
+rows-abreast.** The fork's 1.26-1.32x was measured against llama.cpp's item loop, where the
+baseline walks rows one at a time and pays a divide per (row, K-block) to find each row's
+expert. `i8_kernel` never had that shape: entries are grouped by expert on the host
+(`grp_start`), tiled (`i8_tiles_kernel`, one `tile_off` binary search per block, not per
+row/K-block), and each block then walks the K super-blocks once (`for st < ns`, double-
+buffered global->LDS) with all BM tile entries resident in shared memory. In the inner
+`blk` loop the thread reads its weight rows from LDS once and reuses them across all 16 (TM)
+entries; activations are staged once per super-block and reused across the 4 (or 2) weight
+rows. That is the rows-abreast design plus the grouping llama.cpp's patch had to synthesize
+inside the loop. Candidate 3 therefore reduces to the tile-size retune itself (BM/TM/
+variant-A-vs-B, `I8_BLK_UNROLL`, gfx1031 spill history in the comments) - a template-
+parameter lab stand on the V620, same methodology as the FA repo's one-build stand, and the
+retune should read their negative results first (small tiles for occupancy: -35%).
+
+Queue after this round: (1) cheap screens - grid-stall pad (bitwise-safe), cross-lane DPP
+reduction (bitwise-identical), q8_0 VDR 2->4 (parity-gated); (2) gr.cu microbench, then the
+f16-at-load conversion behind a quality gate if the 9x transfers; (3) router fusion;
+(4) grouped small-grid GEMV; (5) tile retune if the lab stand is wanted at all.
+
+## Cheap screens + gr microbench (2026-11-29, second session): grid-stall REJECT, VDR4 REJECT, DPP ADOPT-CANDIDATE, gr dtype 2.1x-quality-gated
+
+All four runs on the V620, server stopped, cold weights cycled past the 4 MB L2. The S29/S30/S31
+screen infrastructure (STRATA_WARP_DPP, STRATA_Q8_VDR4, STRATA_GRID_STALL_PAD + grid_pad.hpp) was
+already wired in the tree; this session plumbed the missing q8_gemv_bench --vdrdiff flag (with its
+own timing loop), added q8_gemv_bench --gridstall (S31 probe kernel in native_mmvq.cu), and wrote
+gr_dtype_microbench (S32, new device TU + host bench + CMake targets).
+
+**1. Grid-stall pad (S31): REJECT on gfx1030 - the stall does not reproduce.** Probe (idle kernel,
+one float store per block, timed at 255..257 / 511..513 / 767..769 / 1023..1025 / 1535..1537 /
+2047..2049 blocks, block=128, plus 2047..2049 at block=32 for the 65536-work-item trigger, 300
+iters): per-call time scales smoothly with block count (3.20 us at 256 blocks to 4.21 us at 2049,
+~0.5 ns/block) with NO jump at any multiple of 256 or at the work-item trigger - where gfx1201
+reports a fixed ~10 us. Real-kernel A/B confirms (q8_gemv_bench, STRATA_GRID_STALL_PAD=1 vs off):
++/-0.3% across every shape and column count, i.e. noise. grid_pad.hpp and its call site stay
+(env-gated, default path untouched - they become inert on this card); the header's "screen
+pending" note is now answered: the pad is a gfx1201-family workaround, not a gfx1030 lever.
+
+**2. Q8_0 VDR 2->4 (S30): REJECT - slower at every width, and the parity gate trips at w=6.**
+q8_gemv_bench --vdrdiff (GDN qkv 2560->10240, --bw 672): vdr4 vs vdr2 1c 72.9 vs 72.0 us
+(+1.2%), 2c 74.3 vs 71.7 (+3.6%), 3c 74.8 vs 73.1 (+2.3%), 4c 76.7 vs 75.9 (+1.1%),
+6c 100.0 vs 83.5 (+19.8%). Max rel diff vs the vdr2 arm: 0 (ncols=1, same small kernel),
+5.8e-4 / 5.8e-4 / 1.48e-3 (within 2e-3), then 2.132e-3 at 6 cols - over the gate, so the run
+aborts there. The llama.cpp block-07 +4.2% at verify width 8 does not transfer to Strata's
+V620 q8 path on this shape; the integer chain's exactness holds, but float-partial reordering
+pushes a marginal parity fail. STRATA_Q8_VDR4 stays off; SmallTraitsQ80Gen and the wrapper stay
+(env-gated) for a future card, or can be reverted.
+
+**3. Cross-lane DPP (S29): ADOPT CANDIDATE - the single best knob from this round.** bitwise by
+construction (tplain<16> adds the same pairs as the xor butterfly, fp-add commutes; fmaxf exact)
+and q8_gemv_bench --parity reports "identical" at every shape/column under STRATA_WARP_DPP=1.
+Timing (means of two ref runs bracketing one DPP run, --bw 672; the pad run doubles as a drift
+check): GDN qkv -0.4/-1.3/-1.9/-3.2/-6.2% at 1/2/3/4/6 cols; GDN gate -0.3..-7.3%; GDN/QSA out
+-0.2..-2.5%; QSA q -0.2..-6.3%; QSA k/v -2.0/-7.0/-8.2/-10.9/-14.3%; HC down 0..-10.8%;
+HC up -4.7..-20.5%; shared gate/up -3.3..-14.3%; shared down -9.2..-21.6%; head -0.0/-0.0/-0.0/
+-6.1/-6.6% (head at 1-3 cols exactly 0; the row reductions are a small part of a bandwidth kernel
+there, and the win grows exactly where the verify width multiplies the reduction work). The
+ds_bpermute (LDS round-trip) -> DPP row_xmask / permlanex16 swap is the FA-rdna2 win reproduced
+on this card. Next: engine-level A/B (ab_engine.py ref vs STRATA_WARP_DPP=1, identical-token
+check like rows1), then set the flag in the daily config. STRATA_WARP_DPP stays opt-in until
+that passes.
+
+**4. gr_down dtype microbench (S32): the 9x transfers as 2.1x, and the f16 arm changes the
+activation precision - quality-gated.** gr_dtype_microbench (hc_dim=10240, hc_lr=320, 6 x 6.55 MB
+sets cycled cold, 300 iters, 3 interleaved rounds, same binary): bf16-emulated (today's gr.cu
+loop: per-element bf16-bits->f32 + fma) 24.2 us / 270.4 GB/s mean vs f16-at-load (half2 loads,
+v_dot2_f32_f16 f32 accumulate) 11.6 us / 565.0 GB/s - a 2.09x speedup, NOT the ~9x yue2 measured
+for their emulated-bf16 GEMV (29.9 GB/s). gr_down's warp-per-row-piece shape is already at 270
+GB/s; the emulated conversion is not 9x-priced here. Numerics: f16 conversion of the same bf16
+values is range-exact on this data (0.0000% overflow to inf, 0.0004% below the f16 subnormal
+floor from |w| < 2^-14), but arm B rounds the ACTIVATIONS to f16 for the half2 dot: f16 vs bf16
+max rel diff 2.1e-1 (near-zero-sum rows blow up the relative metric), rel L1 vs a host double
+reference 1.9e-4 vs the bf16 arm's 1.3e-7. So the lever is real (~2x on a ~12%-of-PP slice,
+~+2% PP) but it is an activation-precision change, not bit-identical - it sits behind the full
+engine-wide quality gate tied to the activation contract (docs/activation-contract.md and the
+bf16_gemv_parity contract test), exactly as the earlier static read said.
+
+Queue after this round: (1) DPP engine-level A/B + daily-config adoption (the measured candidate) -
+run it per the tier protocol (parking off with --conversation-cache-mib 0, med-of-2 counted, drift
+gates, like rows1; the daily server config carries no conversation-cache flag so the A/B must set
+it explicitly); (2) f16-at-load behind the activation quality gate, only if the ~2x on the HC slice
+is wanted; (3) router fusion (proj+topk, +2-2.5% TG est.); (4) grouped small-grid GEMV; (5) tile
+retune if the lab stand is wanted. Grid-stall pad, VDR4, plan+bell, LDS persistent GEMV, EXPDEC,
+STRATA_EXP_MODE, head-mix: all closed as measured on this card.
+
+Raw logs for this round (archived): ~/engines/logs/2026-11-29-{gridstall-probe,vdr4-screen,dpp-ref1,
+dpp-on1,dpp-ref2,pad-on1,gr-dtype}.log. All screens and the microbench are reproducible from
+build-hip/q8_gemv_bench and build-hip/gr_dtype_microbench; the grid-stall probe re-ran clean after
+the first pass (server idle, 300 iters) - the 512-block cell reads 3.62 us vs 3.22/3.49 at 511/513,
+a ~0.1-0.4 us scheduling wobble, not the gfx1201 fixed ~10 us stall, and the real-kernel pad A/B
+(QSA k/v at 512 blocks, pad=1 vs off) is +/-0.3%, so the reject holds.
+
+## DPP engine-level A/B (11-29): the S29 adoption gate (runbook, then result)
+
+Candidate: STRATA_WARP_DPP=1 - bench win -3..-21% at the verify widths, bitwise per q8_gemv_bench
+--parity (see the cheap-screens section above). Gate, rows1-style: ab_engine.py, 3 interleaved
+rounds, parking off, keyless config; adopt only if the decode medians are not worse and the token
+gate holds (identical completion_tokens + identical first-80 chars per prompt across arms), then
+set the flag in the daily config and re-certify with the full-tier bench_strata_tiers sweep
+(parking off, med-of-4) like rows1.
+
+Config: /tmp/dpp-ab.json = daily (/home/drewster/strata-v620-iq3_s-T9-v6.json) minus `api_key`,
+plus `--conversation-cache-mib 0`; exe stays build-hip/strata (the binary carrying the warp_dpp
+symbol). Arms: A = ref (adopted stack), B = STRATA_WARP_DPP=1. Command (this repo's tools, the
+Strata venv python - harness gotcha (2)):
+
+  ~/git/Strata/.venv/bin/python terminal/tools/ab_engine.py /tmp/dpp-ab.json \
+    A:exe=/home/drewster/git/v620-gfx1030-tuned/build-hip/strata \
+    B:exe=/home/drewster/git/v620-gfx1030-tuned/build-hip/strata,STRATA_WARP_DPP=1 \
+    --rounds 3 --log ~/engines/logs/2026-11-29-ab-dpp.jsonl --port 8090
+
+Daily server is stopped for the run (VRAM) and restarted after. Token gate: diff `n` (usage
+completion_tokens) and the text prefixes per (round, arm, tag) from the jsonl; any mismatch
+rejects the adoption regardless of the timing.
+
+**Result (same day, both gates run): ADOPTED - set STRATA_WARP_DPP=1 in the daily config.**
+
+Gate 1 - ab_engine chat A/B (3 interleaved rounds, keyless /tmp/dpp-ab.json, parking off, logs
+~/engines/logs/2026-11-29-ab-dpp.jsonl): decode medians A vs B = chat0 101.1 vs 100.8 (-0.3%),
+chat1 69.4 vs 70.0 (+0.9%), chat2 73.0 vs 72.8 (-0.3%), long 74.0 vs 74.2 (+0.3%) - flat, inside
+the +/-3-4% same-binary drift. Token gate PASSES: identical completion_tokens and identical first
+80 chars on all 24 rows. The bitwise claim holds at the engine level (construction-exact, as the
+kernel --parity said).
+
+Gate 2 - full-tier sweep (bench_strata_tiers.py, 4 counterbalanced boots alternating arm order,
+2 counted passes per arm per tier, med-of-4, logs ~/engines/logs/2026-11-29-ft-dpp-<boot>-<arm>.log):
+PP dead even at every tier (+-0.15%); TG ref -> DPP = 16k 100.0 -> 99.2 (-0.85%), 32k 99.7 -> 101.9
+(+2.21%), 64k 99.0 -> 99.3 (+0.35%), 128k 96.7 -> 97.1 (+0.47%). The 32k cell is above the
+per-pass spread (A 98.3/99.5/99.8/100.5, B 98.8/101.1/102.6/104.0); 16k's -0.85% is inside noise
+and partly a boot1 warm-up outlier (A 16k pass 103.0 is the high cell of the whole column).
+
+Decision: ADOPT. Three of four tiers faster, mean +0.5%, the 32k (wide-window) tier clearly
+faster, PP untouched, token gate passed - and the change is bitwise-safe, so there is no quality
+risk to carry a neutral chat screen. The chat A/B flatness matches the kernel bench's own +0.0% at
+1-3 columns: the daily single-stream chat workload does not spend its verify width where DPP wins.
+Adoption = STRATA_WARP_DPP=1 in the daily config env; no PP re-certification needed (this run
+measured it directly, dead even). If a future workload is more verify-width-heavy, re-measure at
+that config; the knob is a plain env flag.
