@@ -110,12 +110,83 @@ Full one-line verdicts (including the TG-side and serving-side rejections): migr
 Current generation-6 tier medians (PP/TG): 1061.6/103.6, 1054.8/99.6, 1048.4/94.7, 1037.8/93.7 -
 first configuration over 1000 PP at every tier. Full history: migration doc section 5.
 
-## External review cross-reference (2026-11-29)
+## External deep dive (2026-11-29): ~/git/llama-cpp-rdna-boosts + ~/git/yue2-rocm-v620, PP side
 
-From the repo review in tg-speedup-plan.md ("External review"), the PP campaign gains two
-items: (a) the MoE rows-abreast K walk (llama.cpp r334/PR #338, quantized MUL_MAT_ID
-1.26-1.32x at n=1..8 on a V620, bit-identical, RDNA2-gated) - it is the design candidate 3
-carries into the TG campaign's expert-GEMM work and applies to the PP-side expert GEMM the
-same way; (b) the RDNA2 FA tile-cap removal (llama.cpp block 05: prefill FA tiles 1.3-2.15x
-on RDNA2) plus yue2's GQA-paired split-KV decode (429 GB/s, 84% of peak, same V620) - check
-Strata's QSA attention for per-Q-head KV re-reads before writing a FA campaign plan.
+The full TG-side review is in tg-speedup-plan.md ("External review"). This section maps the same
+two repos onto the PP loops above, newest evidence first. The llama.cpp set (fork 919794500, tip
+r367, 18 blocks) has RDNA2 items validated on a contributor's V620 (r334, PR #338) - with the
+standing caveat that they are NOT on the released tree (TODO #361 waits on re-validation; the
+known failure mode of the FA cap removal is `GGML_ASSERT(max_blocks_per_sm > 0)`, a hard abort,
+not a rate loss). YuE2's kernels are not reusable but carry measured gfx1030 facts.
+
+**1. GDN family (28-29% of PP - the largest non-expert phase).**
+llama.cpp block 03 ships a fused chunked GDN prefill kernel ONLY for RDNA4 (WMMA) and gfx11
+(first-gen WMMA): `gated_delta_net_chunked_bf16.cu` / `..._gfx11.cu`, ports of libr4d's
+`r4d_gdn_kkt_solve_k128_c64` + `r4d_gdn_chunk_scan_k128_v128_c64` (k = head dim 128, c = 64-cell
+chunk). Even llama.cpp's RDNA2 path runs the sequential kernel (block 10's RDNA2 chunked gate
+falls back - no WMMA on gfx1030). So there is no ready RDNA2 chunk kernel anywhere; but the
+chunk-scan ALGORITHM is arch-neutral and the sources are Apache-2.0 (radiance, pinned at
+`third_party/radiance/`, license travels with a port). A RDNA2 port would use scalar v_fma or
+packed fp16 (v_pk_fma_f32) instead of WMMA fragments: O(L) sequential recurrence -> O(L/64)
+chunk scans with a small matmul form. This is the biggest identified PP research item.
+Caveats carried by block 03: the BF16 chunked path was once a prefill-logit regression
+(their issue #113) - gate a port on a logit comparison; exactly one chunked kernel per device
+class; their measured win over upstream's MMA alternative was +3.2% (gfx1151, qwen35 4B).
+
+**2. Expert GEMM (26-28%).**
+- Block 08's fused MoE gate+up+GLU MMQ prefill (`has_gate`, r138): one kernel computes gate+up
+  and applies the GLU multiply - halves the activation reads and drops the separate GLU pass.
+  Check whether Strata's i8_expert tiles run gate and up as separate passes over the same
+  activations; if so, fusing them is bit-safe only if the GLU multiply stays out of the
+  integer chain (gate it like every fusion).
+- Block 10's rows-abreast K walk is decode-side (n=1..8, 1.26-1.32x on a V620); the PP expert
+  GEMM runs many more rows per expert, so the V620 tile retune stays the lever here - but the
+  K-block-read-once principle is the same shape of fix.
+- Block 06: MMB (dequantize-to-WMMA prefill GEMM) is designed OFF on RDNA2 (no WMMA) - not a
+  port candidate. Its sibling `mmf32` (plain SIMT tiled F32 GEMM, m <= 256, BN=256 below m=64,
+  fixed reduction tree, no atomics) measured +4.2% pp512/pp2048 on gfx1201 but went opt-in on
+  RDNA3 after -1.3..-2.2% at pp2048 on gfx1100 - the tile needs per-arch shaping. Lesson for
+  `STRATA_RDNA2_SGEMM=1` (author-side +56% on an RX 6800, never measured here): measure before
+  believing, expect the tile to need RDNA2-specific shaping, and note their fixed-reduction-tree
+  construction is how they made a custom GEMM deterministic.
+
+**3. QSA attention (~26%).**
+- Block 05 r334: the r76-era RDNA2 tile caps were PURE LOSS - gfx1030 took 8-column prefill
+  tiles where every arch takes 32/64 (contributor, gfx1030: D=128 f16 prefill 1.88x, D=512
+  2.15x, D=576 1.33x, D=128 decode 1.21x, FLASH_ATTN_EXT 7405/7405 after). The lesson
+  generalizes: compute occupancy from the kernel's VGPRs/LDS against a WGP instead of
+  conservative caps. Check Strata's scorer/attention tile selections for the same pattern.
+- Block 05 r208: RDNA2 prefill `q_global` threshold 16 -> 64 + the D=256 ncols2 cap lift.
+- yue2 (same V620): GQA-paired split-KV flash decode, both Q heads of a KV head in one block,
+  429 GB/s = 84% of peak; split BN=512 sized for the 128 MB Infinity Cache. Decode-side, but it
+  is the existence proof for the pairing idea.
+- Cross-check against the rejected table: DOT2 scoring was 1.9x faster as a micro-bench and
+  1.48x SLOWER in-engine - micro-bench wins in this family have not transferred before.
+
+**4. HC family (~12%).**
+yue2 measured emulated bf16 GEMV at 29.9 GB/s vs fp16 262 GB/s on gfx1030 (~9x). Strata's dense
+projections are FP16-in/FP32-acc (STRATA_HIP_PROMPT_F16 default-on) so rocBLAS is safe; but the
+HC read kernels (gr.cu reads w_down/w_up/w_inject as uint16_t) need a dtype check - if the pack
+stores bf16 there and the kernel does emulated bf16 math rather than an explicit convert,
+converting the dense weights to f16 at load is a lever. Unconfirmed static reading - check
+gr.cu's math before planning anything.
+
+**5. Transport/staging (host +2-3%).**
+llama.cpp r369's H2D staging pipeline vs gather (+8.1% at 40% residency coverage on a 2-card
+tensor split, crossover ~70%) is built on llama.cpp's host-expert-pool architecture; Strata runs
+its own expert cache and pcie-frac 0.00 by adopted decision. Not portable. The only transferable
+principle: if PCIe staging is ever revisited, pick stage-vs-gather by a measured per-device
+crossover (theirs: exposure bytes per token vs a calibrated 38 us/token), not by a residency
+percentage.
+
+**6. Everywhere.** The grid-stall pad (r226): a fixed ~10 us stall when a grid dimension is a
+multiple of 256, hidden above ~2048 blocks; pad by one block when the shape hits the multiple.
+Bitwise-safe launch-shape change; PP grids are mostly large but mid-size launches may hit it.
+
+Licensing note: the libr4d-derived chunk-GDN sources are Apache-2.0 (radiance 04247d1125, NOTICE
+must travel with a port); the rest of the patch set is MIT.
+
+PP queue after this dive: (1) GDN chunk-scan port research (novel, largest phase), (2) expert
+gate+up+GLU fusion check + the V620 tile retune, (3) attention/occupancy cap review,
+(4) gr.cu dtype check, (5) grid-stall screen. The prior open threads (i8 expert tile retune,
+scalar GDN recurrence research, STRATA_RDNA2_SGEMM measurement, hugepages/memlock) all stand.
