@@ -5,6 +5,8 @@
 //
 //     build/q8_gemv_bench [--cols 1,2,3,4,6] [--iters 50] [--bw GB/s]
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -43,12 +45,126 @@ std::vector<int> ints(const std::string& s) {
 }
 }  // namespace
 
+// --bellbench: the router-ring pair the engine launches per MoE layer per verify window (the
+// "router+bell" stage: 4.6 ms of a 36.4 ms window on the V620 daily config, 48 layers, each a
+// 1-block plan kernel + a 1-block doorbell publish into host-mapped pinned memory with system
+// fences). Decomposes the stage: a near-empty 1-block launch as the floor, the plan alone
+// (resident_plan: the all-resident path; resident_hits_plan: the partial-VRAM path), the publish
+// alone (all experts resident: no payload copy; with misses: the window's rows copied over PCIe
+// into the mapped ring), and the pairs, at the engine's shapes (4 tokens x 10 experts, N = 2560,
+// 512 experts). 300 timed iterations after 30 warmups.
+static void bell_bench(int iters) {
+    const int T = 4, K = 10, N = 2560, NE = 512;
+    const int entries = T * K;
+    const long long capx = 160;   // the engine plans for its max window, not the current one
+    const int plan_i32 = (int) ((4 + (capx + 1) + 2 * capx + 1) & ~1ll) + (int) (4 * capx) + 16;
+    std::mt19937 rng(11);
+    void *d_x, *d_cache;
+    ck(cudaMalloc(&d_x, (size_t) T * N * 4), "x");
+    ck(cudaMalloc(&d_cache, 1 << 20), "cache");
+    std::vector<float> hx((size_t) T * N);
+    for (auto& v : hx) v = (float) (int) (rng() % 2000 - 1000) / 64.f;
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x copy");
+    int32_t* d_ids;
+    ck(cudaMalloc(&d_ids, entries * 4), "ids");
+    std::vector<int32_t> hids(entries);
+    for (auto& v : hids) v = (int32_t) (rng() % NE);
+    ck(cudaMemcpy(d_ids, hids.data(), entries * 4, cudaMemcpyHostToDevice), "ids copy");
+    int32_t *d_res_ok, *d_res_miss, *d_res_hits;
+    ck(cudaMalloc(&d_res_ok, NE * 4), "res ok");
+    ck(cudaMalloc(&d_res_miss, NE * 4), "res miss");
+    ck(cudaMalloc(&d_res_hits, NE * 4), "res hits");
+    std::vector<int32_t> rok(NE, 0), rmis(NE, 0), rhit(NE, -1);
+    for (int e = 0; e < NE; ++e) { rok[e] = e; rmis[e] = e; rhit[e] = (rng() % 1000) < 925 ? e : -1; }   // 92.5% resident
+    for (int i = 0; i < entries; ++i) if (rng() % 20 == 0) rmis[hids[i]] = -1;   // ~5% of the window's entries miss
+    ck(cudaMemcpy(d_res_ok, rok.data(), NE * 4, cudaMemcpyHostToDevice), "res ok copy");
+    ck(cudaMemcpy(d_res_miss, rmis.data(), NE * 4, cudaMemcpyHostToDevice), "res miss copy");
+    ck(cudaMemcpy(d_res_hits, rhit.data(), NE * 4, cudaMemcpyHostToDevice), "res hits copy");
+    int32_t *d_plan, *d_dst4;
+    uint32_t* d_skip;
+    ck(cudaMalloc(&d_plan, plan_i32 * 4), "plan");
+    ck(cudaMalloc(&d_dst4, 16), "dst4");
+    ck(cudaMalloc(&d_skip, 4), "skip");
+    ck(cudaMemset(d_skip, 0, 4), "skip zero");
+    float *h_xo, *m_xo; int32_t *h_io, *m_io, *h_wo, *m_wo, *h_src, *m_src;
+    uint32_t *h_seq, *m_seq;
+    ck(cudaHostAlloc(&h_xo, (size_t) T * N * 4, cudaHostAllocMapped), "xo");
+    ck(cudaHostAlloc(&h_io, entries * 4, cudaHostAllocMapped), "io");
+    ck(cudaHostAlloc(&h_wo, entries * 4, cudaHostAllocMapped), "wo");
+    ck(cudaHostAlloc(&h_seq, 64, cudaHostAllocMapped), "seq");
+    ck(cudaHostAlloc(&h_src, 16, cudaHostAllocMapped), "src");
+    ck(cudaHostGetDevicePointer((void**) &m_xo, h_xo, 0), "xo dev");
+    ck(cudaHostGetDevicePointer((void**) &m_io, h_io, 0), "io dev");
+    ck(cudaHostGetDevicePointer((void**) &m_wo, h_wo, 0), "wo dev");
+    ck(cudaHostGetDevicePointer((void**) &m_seq, h_seq, 0), "seq dev");
+    ck(cudaHostGetDevicePointer((void**) &m_src, h_src, 0), "src dev");
+    const auto time_us = [&](const char* what, auto&& fn) {
+        for (int i = 0; i < 30; ++i) fn(i);
+        ck(cudaDeviceSynchronize(), "warm sync");
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "evt"); ck(cudaEventCreate(&e1), "evt");
+        ck(cudaEventRecord(e0), "rec");
+        for (int i = 0; i < iters; ++i) fn(i);
+        ck(cudaEventRecord(e1), "rec");
+        ck(cudaEventSynchronize(e1), "evt sync");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+        const double us = ms * 1000.0 / iters;
+        std::printf("  %-30s %8.2f us/call  %6.2f ms / 48-layer window\n", what, us, us * 48.0 / 1000.0);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    };
+    std::printf("bell_bench: T=%d K=%d N=%d NE=%d, %d timed iters\n", T, K, N, NE, iters);
+    time_us("floor (1x128 mapped copy)", [&](int i) {
+        (void) i;
+        K::copy_i32_from_mapped_unless(d_dst4, m_src, 4, d_skip, 999u, nullptr);
+    });
+    time_us("resident_plan (all resident)", [&](int i) {
+        K::resident_plan(d_ids, entries, K, d_res_ok, NE, (const uint8_t*) d_cache, nullptr, 16, d_plan, capx, d_skip, (uint32_t) (i + 1), nullptr);
+    });
+    time_us("resident_hits_plan (92.5%)", [&](int i) {
+        (void) i;
+        K::resident_hits_plan(d_ids, entries, K, d_res_hits, NE, (const uint8_t*) d_cache, nullptr, 16, d_plan, capx, nullptr);
+    });
+    time_us("publish_res (all resident)", [&](int i) {
+        (void) i;
+        K::doorbell_publish_res((const float*) d_x, d_ids, d_res_ok, NE, (int64_t) T * N, entries, m_xo, m_io, m_seq, nullptr);
+    });
+    time_us("publish_res (5% entries miss)", [&](int i) {
+        (void) i;
+        K::doorbell_publish_res((const float*) d_x, d_ids, d_res_miss, NE, (int64_t) T * N, entries, m_xo, m_io, m_seq, nullptr);
+    });
+    time_us("pair: hits_plan + publish_miss", [&](int i) {
+        K::resident_hits_plan(d_ids, entries, K, d_res_hits, NE, (const uint8_t*) d_cache, nullptr, 16, d_plan, capx, nullptr);
+        K::doorbell_publish_res((const float*) d_x, d_ids, d_res_hits, NE, (int64_t) T * N, entries, m_xo, m_io, m_seq, nullptr);
+    });
+    time_us("pair: plan + publish_miss", [&](int i) {
+        K::resident_plan(d_ids, entries, K, d_res_ok, NE, (const uint8_t*) d_cache, nullptr, 16, d_plan, capx, d_skip, (uint32_t) (i + 1), nullptr);
+        K::doorbell_publish_res((const float*) d_x, d_ids, d_res_miss, NE, (int64_t) T * N, entries, m_xo, m_io, m_seq, nullptr);
+    });
+    cudaFree(d_x);
+    cudaFree(d_cache);
+    cudaFree(d_ids);
+    cudaFree(d_res_ok);
+    cudaFree(d_res_miss);
+    cudaFree(d_res_hits);
+    cudaFree(d_plan);
+    cudaFree(d_dst4);
+    cudaFree(d_skip);
+    cudaFreeHost(h_xo);
+    cudaFreeHost(h_io);
+    cudaFreeHost(h_wo);
+    cudaFreeHost(h_seq);
+    cudaFreeHost(h_src);
+}
+
 int main(int argc, char** argv) {
     std::vector<int> cols = {1, 2, 3, 4, 6};
     int iters = 50;
     double bw = 0;
     bool packed = false;   // --packed: time the registered packed copies (STRATA_Q8_PACKED=1 path) and check bitwise
     bool parity = false;   // --parity: every column of a multi-column call is bitwise the single-column call on it
+    bool bell = false;   // --bellbench: the router-ring pair decomposition (plan + doorbell publish)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cols" && i + 1 < argc) cols = ints(argv[++i]);
@@ -56,11 +172,16 @@ int main(int argc, char** argv) {
         else if (a == "--bw" && i + 1 < argc) bw = std::atof(argv[++i]);
         else if (a == "--packed") packed = true;
         else if (a == "--parity") parity = true;
+        else if (a == "--bellbench") bell = true;
     }
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "props");
     std::printf("q8_gemv_bench: %s\n", prop.name);
     std::mt19937 rng(7);
+    if (bell) {
+        bell_bench(iters >= 2 ? iters * 6 : 300);
+        return 0;
+    }
     for (const Shape& s : SHAPES) {
         const size_t bytes = (size_t) s.n_out * (s.n_in / 32) * 34;
         const int copies = (int) std::max<size_t>(1, std::min<size_t>(16, ((size_t) 512 << 20) / bytes));

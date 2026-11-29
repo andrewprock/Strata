@@ -660,5 +660,33 @@ order, warp_sum and cross-warp reduction (bitwise; --parity identical, 69/70 che
   (Unconfirmed static analysis, not a measurement: the L1-eviction reading of the staging-vs-plain
   gap; what is measured is every number above.)
 
+
+## Candidate 2 (2026-11-29): plan+bell consolidation - CLOSED, the stage was a misattribution
+
+Candidate 2 set out to cut the "plan+bell" stage (4.58 ms/window, 12.6% of 36.4 ms) by fusing the
+per-(layer, group) 1-block plan kernel with the doorbell publish into one launch. Measured first:
+
+- Micro-bench (`q8_gemv_bench --bellbench`, 300 iters, engine shapes T=4, K=10, N=2560, NE=512,
+  mapped host ring): 1x128 launch floor 4.3 us; resident_plan 4.7; resident_hits_plan 4.5;
+  doorbell_publish_res 5.4 (all resident) / 10.2 (with misses, the 40 KB PCIe copy); pair 14.4 us
+  -> 0.69 ms/48-layer window. The pair is additive (no overlap) and matches launch-floor physics.
+- The engine's stage-17 number could not be reconciled with that, so stage 17 was split with a new
+  profile stamp 15 ("pre-plan") before the plan launch (verify.cpp; the names arrays for the trace,
+  the per-T report and profile_report all gained the name), and one window's raw GPU stamps were
+  dumped (TEMP diagnostic, since removed).
+- Warm steady-state per-layer timeline (window 41): routing proj+topk 25-27 us, idle before the
+  plan 2.6 us, plan+bell kernels 9.6-10.2 us. The old stage-17 span was [out-proj end -> publish
+  end] for GDN layers - because GDN layers stamp no indices 7-14, the delta loop silently pulled
+  hc1-up (~58 us) and the routing (~25 us) into it. The GPU is NOT starved: the host enqueues the
+  plan 2.6 us after the routing finishes.
+- Corrected profile: plan+bell 0.47 ms/window (1.3%), pre-plan 6.80 ms (out-proj + hc1-up +
+  routing), VRAM hits 9.4 ms (25%), shared+quant 2.33 ms, head 1.84 ms.
+- Disposition: fusing plan+publish saves ~4-5 us/layer (~0.2 ms, +0.5% TG) - below the noise bar.
+  CLOSED. The stamp-15 split stays merged: it makes the decode GPU-stage report honest, and the
+  stage names now say what they measure.
+- New facts for the queue (unconfirmed static reading of the warm timeline, not follow-up work):
+  routing proj+topk is 25 us/layer for a 2.6 MB weight read (~100 GB/s effective, 10x off peak) -
+  a fused/faster router kernel is worth ~0.7-0.9 ms (+2-2.5% TG) if the top-k can join the GEMV
+  epilogue; VRAM hits (9.4 ms) remains the largest single stage.
 Queue after this: candidate 2 (plan+bell consolidation, +1-3%), candidate 3 (expert-GEMM tile
 retune - PP campaign, TG lever #2, +5%), candidate 4 (grouped small-grid GEMV, +0.5-1.5%).

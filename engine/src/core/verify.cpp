@@ -737,7 +737,7 @@ void Verifier::trace_dump(std::FILE* f) const {
     if (!g_trace || f == nullptr) return;
     static const char* names[kProfPer] = {"pre", "hc-read0", "qkv gemv", "conv", "ab", "z", "rec", "kv-idx",
                                           "k/v rope", "kv append", "q", "scores+topk", "kv-resolve", "attention",
-                                          "gate", "", "out-proj", "router+ring", "shared", "waitA", "VRAM hits", "waitB",
+                                          "gate", "pre-plan", "out-proj", "router+ring", "shared", "waitA", "VRAM hits", "waitB",
                                           "PCIe grp", "waitCPU", "combine", "", "head", "", "", "", "", "", "", "router done"};
     const uint64_t end = g_trace_next.load();
     const uint64_t n = end < 160 ? end : 160;
@@ -3122,6 +3122,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        stamp(l, 15, grp);   // the profile only: the plan / doorbell launches start here; 15 = what idle the GPU saw after the routing
         if (ar_on()) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
@@ -3722,7 +3723,7 @@ std::string Verifier::profile_by_t_report() {
     if (!prof_on_) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "qkv gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "router+plan", "shared+quant",
+                                          "attention", "gate", "pre-plan", "out-proj", "router+plan", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up"};
     std::string out;
@@ -3782,7 +3783,7 @@ std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "plan+bell", "shared+quant",
+                                          "attention", "gate", "pre-plan", "out-proj", "plan+bell", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  hc1 norm", "  hc1 down", "  hc1 up",
                                           "router (proj+topk)"};
