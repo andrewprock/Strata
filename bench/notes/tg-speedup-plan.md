@@ -952,3 +952,32 @@ risk to carry a neutral chat screen. The chat A/B flatness matches the kernel be
 Adoption = STRATA_WARP_DPP=1 in the daily config env; no PP re-certification needed (this run
 measured it directly, dead even). If a future workload is more verify-width-heavy, re-measure at
 that config; the knob is a plain env flag.
+
+## f16-at-load, arm C added (11-29, same day): the quality gate collapses on the default bf16-act path
+
+The first microbench compared arm B (f32 acts -> f16, v_dot2) against arm A (f32 acts, bf16
+weights) and reported 2.1e-1 max rel diff / 1.9e-4 rel L1 - which looked like an activation-
+precision change. It was an artifact of the bench's F32 ACTIVATIONS: gr.cu's default decode path
+reads bf16 activations (uint16 xq), and bf16 -> f16 is EXACT (f16 has more mantissa bits), so the
+products are the same values; only v_dot2's pairwise f32-accumulate order changes. Added arm C
+(gr_down_f16_bf16acts: bf16 xq converted in-kernel bf16->f32->f16, half2 weights, v_dot2) to
+gr_dtype_microbench; run logs ~/engines/logs/2026-11-29-gr-dtype-armC.log.
+
+Means (300 iters, 6 x 6.55 MB sets cold, 3 interleaved rounds): bf16 24.5 us / 267.8 GB/s |
+f16(f32 acts) 11.7 us / 561.5 GB/s | f16(bf16 acts) 11.6 us / 562.8 GB/s - ratio 2.10x both arms.
+Numerics: rel L1 vs a host double reference over the arm's OWN operands - bf16 1.329e-07 |
+f16(f32 acts) 1.866e-04 (the f32->f16 act rounding; NOT the decode path) | f16(bf16 acts)
+7.515e-08 (indistinguishable from today's bf16 path; the v_dot2 reorder is ~1e-8). 0.0000%
+overflow, 0.0004% of weights below the f16 subnormal floor.
+
+So the f16 lever is NOT precision-changing on the default path: it is 2.10x at the gr_down shape
+(~12%-of-PP slice, ~+2% PP equivalent) at the current accuracy. The gate is now the ENGINE one,
+not a numerics one: implement f16-at-load behind a flag (weights converted once at load; the gr
+kernels take the same bf16 xq, convert in-kernel to f16, half2 v_dot2 accumulate), pass the
+existing gr parity harnesses (gr_parity/gr_multi_parity), then ab_engine + the full-tier sweep
+exactly like DPP. The f32-activation variant (fp32_activations gr path) keeps the 1.9e-4-class
+delta - the flag's default must read bf16 activations.
+
+Queue after this round: (1) f16-at-load IMPLEMENTATION (flag + load conversion + gr kernel pair +
+parity + ab_engine + tier sweep) - the gate question is answered, this is the next project;
+(2) router fusion (proj+topk, +2-2.5% TG est.); (3) grouped small-grid GEMV; (4) tile retune.

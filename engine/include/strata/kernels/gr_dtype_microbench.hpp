@@ -24,4 +24,12 @@ void gr_dtype_microbench_bf16(const float* x, const uint16_t* w_bf16, float* y,
 void gr_dtype_microbench_f16(const float* x, const void* w_f16, float* y,
                              int hc_dim, int hc_lr, void* stream);
 
+/// Arm C: the default decode path's activations - bf16 xq converted to f16 (EXACT: f16 has more
+/// mantissa bits than bf16, so every in-range value maps identically), half2 weights, v_dot2
+/// accumulate.  The products equal the bf16 route's; only v_dot2's pairwise f32-accumulate order
+/// differs.  Decides whether the lever is "activation-precision change" (arm B, f32 acts) or
+/// "summation-reorder only" (this arm).
+void gr_dtype_microbench_f16_bf16acts(const uint16_t* xq, const void* w_f16, float* y,
+                                      int hc_dim, int hc_lr, void* stream);
+
 }  // namespace strata::kernels

@@ -75,6 +75,10 @@ int main(int argc, char** argv) {
     std::vector<float> x(hc_dim);
     for (auto& v : x) v = nz(rng);
 
+    // the default decode path stores the gr activations as bf16 (uint16 xq); arm C feeds those,
+    // converted to f16 in-kernel (exact for every in-range value) - the pair that decides the gate
+    std::vector<uint16_t> xq(hc_dim);
+    for (int i = 0; i < hc_dim; ++i) xq[i] = K::bf16_from_f32(x[i]);
     // weights per set: bf16 (uniform -> bf16 via the shared header) and the f16 conversion of the SAME values;
     // count the range-changing conversions (|v| beyond f16's max -> inf, below the f16 subnormal floor).
     std::vector<std::vector<uint16_t>> wb(sets);
@@ -98,11 +102,15 @@ int main(int argc, char** argv) {
     std::printf("f16 conversion of the bf16 values: %.4f%% overflow to inf, %.4f%% below the f16 subnormal floor (precision loss)\n",
                 n_big * 100.0 * frac, n_small * 100.0 * frac);
 
-    float *d_x = nullptr, *d_y = nullptr, *d_y2 = nullptr;
+    float *d_x = nullptr, *d_y = nullptr, *d_y2 = nullptr, *d_y3 = nullptr;
     ck(cudaMalloc(&d_x, sizeof(float) * hc_dim), "x");
     ck(cudaMalloc(&d_y, sizeof(float) * hc_lr), "y");
     ck(cudaMalloc(&d_y2, sizeof(float) * hc_lr), "y2");
+    ck(cudaMalloc(&d_y3, sizeof(float) * hc_lr), "y3");
     ck(cudaMemcpy(d_x, x.data(), sizeof(float) * hc_dim, cudaMemcpyHostToDevice), "x copy");
+    uint16_t* d_xq = nullptr;
+    ck(cudaMalloc(&d_xq, sizeof(uint16_t) * hc_dim), "xq");
+    ck(cudaMemcpy(d_xq, xq.data(), sizeof(uint16_t) * hc_dim, cudaMemcpyHostToDevice), "xq copy");
     std::vector<void*> db(sets), df(sets);
     for (int s = 0; s < sets; ++s) {
         ck(cudaMalloc(&db[s], wbytes), "w_bf16");
@@ -130,35 +138,46 @@ int main(int argc, char** argv) {
     };
     const auto gbs = [&](double us) { return wbytes / (us * 1e3); };
 
-    std::vector<double> us_a(rounds), us_b(rounds);
+    std::vector<double> us_a(rounds), us_b(rounds), us_c(rounds);
     for (int r = 0; r < rounds; ++r) {   // interleaved arms per round
         us_a[r] = time_arm([&](int i) { K::gr_dtype_microbench_bf16(d_x, (const uint16_t*) db[i % sets], d_y, hc_dim, hc_lr, st); });
         us_b[r] = time_arm([&](int i) { K::gr_dtype_microbench_f16(d_x, df[i % sets], d_y2, hc_dim, hc_lr, st); });
-        std::printf("round %d: bf16 %7.1f us  %6.1f GB/s   |   f16 %7.1f us  %6.1f GB/s\n",
-                    r, us_a[r], gbs(us_a[r]), us_b[r], gbs(us_b[r]));
+        us_c[r] = time_arm([&](int i) { K::gr_dtype_microbench_f16_bf16acts(d_xq, df[i % sets], d_y3, hc_dim, hc_lr, st); });
+        std::printf("round %d: bf16 %7.1f us  %6.1f GB/s   |   f16(f32 acts) %7.1f us  %6.1f GB/s   |   f16(bf16 acts) %7.1f us  %6.1f GB/s\n",
+                    r, us_a[r], gbs(us_a[r]), us_b[r], gbs(us_b[r]), us_c[r], gbs(us_c[r]));
     }
     const double ma = std::accumulate(us_a.begin(), us_a.end(), 0.0) / rounds;
     const double mbb = std::accumulate(us_b.begin(), us_b.end(), 0.0) / rounds;
-    std::printf("means:      bf16 %7.1f us  %6.1f GB/s   |   f16 %7.1f us  %6.1f GB/s   ratio %.2fx\n",
-                ma, gbs(ma), mbb, gbs(mbb), ma / mbb);
+    const double mcc = std::accumulate(us_c.begin(), us_c.end(), 0.0) / rounds;
+        std::printf("means:      bf16 %7.1f us  %6.1f GB/s   |   f16(f32 acts) %7.1f us  %6.1f GB/s   |   f16(bf16 acts) %7.1f us  %6.1f GB/s   ratio %.2fx / %.2fx\n",
+                ma, gbs(ma), mbb, gbs(mbb), mcc, gbs(mcc), ma / mbb, ma / mcc);
 
-    // outputs: arm A vs arm B, and each against a host double reference over the same bf16 bits
+    // outputs: arm A (f32 acts) vs arm B (f32 acts, f16/v_dot2) and arm C (bf16 acts, f16/v_dot2);
+    // each against a host double reference over the SAME operands the arm reads (so the act-format
+    // difference between A/B and C is kept out of the gate number).
     K::gr_dtype_microbench_bf16(d_x, (const uint16_t*) db[0], d_y, hc_dim, hc_lr, st);
     K::gr_dtype_microbench_f16(d_x, df[0], d_y2, hc_dim, hc_lr, st);
+    K::gr_dtype_microbench_f16_bf16acts(d_xq, df[0], d_y3, hc_dim, hc_lr, st);
     ck(cudaDeviceSynchronize(), "sync");
-    std::vector<float> ya(hc_lr), yb(hc_lr), yref(hc_lr);
+    std::vector<float> ya(hc_lr), yb(hc_lr), yc(hc_lr), yref32(hc_lr), yref16(hc_lr);
     ck(cudaMemcpy(ya.data(), d_y, sizeof(float) * hc_lr, cudaMemcpyDeviceToHost), "ya");
     ck(cudaMemcpy(yb.data(), d_y2, sizeof(float) * hc_lr, cudaMemcpyDeviceToHost), "yb");
+    ck(cudaMemcpy(yc.data(), d_y3, sizeof(float) * hc_lr, cudaMemcpyDeviceToHost), "yc");
     for (int k = 0; k < hc_lr; ++k) {
-        double acc = 0;
+        double a32 = 0, a16 = 0;
         const uint16_t* row = wb[0].data() + (size_t) k * hc_dim;
-        for (int i = 0; i < hc_dim; ++i)
-            acc += (double) x[i] * (double) K::f32_from_bf16(row[i]);
-        yref[k] = (float) acc;
+        for (int i = 0; i < hc_dim; ++i) {
+            const double w = (double) K::f32_from_bf16(row[i]);
+            a32 += (double) x[i] * w;
+            a16 += (double) K::f32_from_bf16(xq[i]) * w;
+        }
+        yref32[k] = (float) a32;
+        yref16[k] = (float) a16;
     }
-    std::printf("outputs: f16 vs bf16 max rel diff %.3e | bf16 vs double ref rel L1 %.3e | f16 vs double ref rel L1 %.3e\n",
-                max_rel_diff(ya, yb), rel_l1(ya, yref), rel_l1(yb, yref));
-
+    std::printf("outputs: f16(f32 acts) vs bf16 max rel diff %.3e | f16(bf16 acts) vs bf16 max rel diff %.3e\n",
+                max_rel_diff(ya, yb), max_rel_diff(ya, yc));
+    std::printf("         rel L1 vs double ref: bf16 %.3e | f16(f32 acts) %.3e | f16(bf16 acts) %.3e (refs over the arm's own acts)\n",
+                rel_l1(ya, yref32), rel_l1(yb, yref32), rel_l1(yc, yref16));
     for (int s = 0; s < sets; ++s) { cudaFree(db[s]); cudaFree(df[s]); }
     cudaFree(d_x);
     cudaFree(d_y);
