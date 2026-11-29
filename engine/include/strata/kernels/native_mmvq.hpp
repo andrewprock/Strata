@@ -100,6 +100,14 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
+/// S30 STRATA_Q8_VDR4 (screen): the Q8_0 verify dot on the VDR=4 traits regardless of the env flag, so
+/// q8_gemv_bench --vdrdiff can run both arms in one process.  PARITY ROUTE, not bitwise: two float partials
+/// per block instead of four, integer chain exact by bound (|sum| < 2^22).  Default path untouched.
+void native_q8_0_mmvq_vdr4(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int ncols, void* stream);
+/// S31 (screen): the grid-stall probe - launch an idle grid of `blocks` x `threads`, no sync (the
+/// caller's events bracket a launch loop; q8_gemv_bench --gridstall).
+void native_grid_stall_probe(float* out, int blocks, int threads, void* stream);
 /// STRATA_Q8_PACKED=1 (opt-in): a lossless load-time repack of a Q8_0 matrix into a qs plane (n_out x n_in int8)
 /// followed by a d plane (n_out x n_in / 32 fp16), the same bytes (34 per 32 values). A registered matrix's
 /// native_q8_0_mmvq calls (keyed by its GGUF-layout device pointer, which stays valid for the prompt path) read the

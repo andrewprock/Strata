@@ -35,6 +35,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
+#include "grid_pad.hpp"   // gfx1201-style grid-stall pad (STRATA_GRID_STALL_PAD, screen)
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
@@ -147,7 +148,33 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
+// S29 STRATA_WARP_DPP=1 (screen): the device side reads a lazily-synced symbol - a __device__ function
+// cannot call getenv, and this file's env pattern picks template arms at launch.  warp_dpp_sync() runs
+// once per process at the launch entries (native_mmvq, the quantize kernels) before the first kernel
+// that calls warp_sum/warp_max.
+// The xor butterflies become DPP row_xmask / permlanex16 moves (s26_tsum.cuh's xmov) instead of
+// ds_bpermute LDS round-trips.  tplain<16> runs the SAME offsets
+// (16, 8, 4, 2, 1) and adds the same pair of values at each level, so the float result is BITWISE the
+// butterfly's; fmaxf is exact in any order.  flash-attention-rdna2 measured the win on an RX 6800 XT.
+__device__ int g_warp_dpp = -1;   // -1: not synced, 0: off, 1: on
+static bool warp_dpp_on_host() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WARP_DPP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+static void warp_dpp_sync() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (!warp_dpp_on_host()) return;
+    const int one = 1;
+    if (cudaMemcpyToSymbol(g_warp_dpp, &one, sizeof(one)) != cudaSuccess) (void) cudaGetLastError();
+}
+__device__ __forceinline__ bool warp_dpp_on() { return g_warp_dpp == 1; }
 __device__ __forceinline__ float warp_sum(float x) {
+    if (warp_dpp_on()) return s26ts::tplain<16>(x);
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
@@ -156,6 +183,14 @@ __device__ __forceinline__ float warp_sum(float x) {
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+    if (warp_dpp_on()) {
+        x = fmaxf(x, s26ts::xmov<16>(x));
+        x = fmaxf(x, s26ts::xmov<8>(x));
+        x = fmaxf(x, s26ts::xmov<4>(x));
+        x = fmaxf(x, s26ts::xmov<2>(x));
+        x = fmaxf(x, s26ts::xmov<1>(x));
+        return x;
+    }
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
@@ -1213,6 +1248,40 @@ struct SmallTraits<Q80Block, 8> {
     }
 };
 
+// S30 STRATA_Q8_VDR4=1 (screen): the Q8_0 dot at VDR=4 - TWO threads per 32-element block, each walking
+// FOUR int32 words (16 codes) through ONE dp4a chain before the single d0*d1 scale fma, instead of four
+// threads x (2 dp4a + 1 fma).  Same integer work, half the float work per block.  The integer chain stays
+// exact (|sum| <= 4 words * 4 lanes * 128 * 127 < 2^22 in int32); the float partial-sum ORDER changes
+// (two partials per block instead of four), so this is the parity route, not bitwise.  Source design:
+// llama-cpp-rdna-boosts block 07 (mmvq VDR, Q8_0 +4.2% at verify width 8, r290).  Screened by
+// q8_gemv_bench --vdrdiff; adopt behind arch_defaults only on a measured win.
+template<int VDR>
+struct SmallTraitsQ80Gen {
+    static_assert(VDR == 2 || VDR == 4, "the Q8_0 dot runs 2 or 4 int32 words per chain");
+    using Block = Q80Block;
+    static constexpr int DIV = 32, T = 8 / VDR, KBY = 1, BPI = VDR * WARPS * WARP / 8;
+    __device__ static int kqs(int tid) { return VDR * (tid % T); }
+    struct W { int v[VDR]; float d0; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
+        r.d0 = w->d;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR; ++i) {
+            const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
+            sumi = STRATA_DP4A(r.v[i], u, sumi);
+        }
+        const float d1 = __low2float(x->ds);
+        return r.d0 * d1 * float(sumi);
+    }
+};
+
+
 template<>
 struct SmallTraits<IQ4NLBlock, 4> {
     using Block = IQ4NLBlock;
@@ -1897,8 +1966,12 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
                 }
             }
         }
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        {
+            dim3 g((unsigned) n_out);
+            grid_stall_padded(g, threads);   // gfx1201-style grid-stall pad (STRATA_GRID_STALL_PAD, screen)
+            if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, g, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, g, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        }
         return;
     }
     constexpr int ROWS = 2;
@@ -3481,6 +3554,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    warp_dpp_sync();   // S29: one-time device-symbol sync before a kernel that uses warp_sum/warp_max
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
@@ -3497,6 +3571,7 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(up);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    warp_dpp_sync();   // S29: one-time device-symbol sync before a kernel that uses warp_sum/warp_max
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
@@ -3893,10 +3968,56 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
+// S30 STRATA_Q8_VDR4=1 (screen): the Q8_0 verify dot on the VDR=4 traits (SmallTraitsQ80Gen<4>).
+// The ncols == 1 path keeps the VDR=2 small kernel - the screen targets the verify-width loop.
+static bool q8_vdr4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_VDR4");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+void native_q8_0_mmvq_vdr4(const void* weights, const void* x_q8_1, float* y,
+                    int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    if (ncols > 1) {
+        launch_multi<SmallTraitsQ80Gen<4>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, WARPS);
+    if (n_in / 32 < 2 * WARPS * WARP / 8) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_small_mmvq_kernel<Q80Block, 8, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+    } else {
+        native_small_mmvq_kernel<Q80Block, 8, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+    }
+    launch_check();
+}
+/// S31 --gridstall probe (screen): the gfx1201 dispatch-stall screen for the V620 - an idle kernel
+/// (one float store per block) timed from q8_gemv_bench --gridstall at block counts around the
+/// 256-multiple / 65536-work-item triggers.  No sync inside the call; the caller's events bracket
+/// a launch loop, so the measured per-call time includes any fixed dispatch wait.
+__global__ void grid_stall_probe_kernel(float* __restrict__ out) {
+    if (threadIdx.x == 0) out[blockIdx.x] = 1.0f;
+}
+void native_grid_stall_probe(float* out, int blocks, int threads, void* stream) {
+    grid_stall_probe_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(out);
+}
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    if (q8_vdr4_on()) { native_q8_0_mmvq_vdr4(weights, x_q8_1, y, n_in, n_out, ncols, stream); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -3971,6 +4092,7 @@ static int dense_i8_tc_min_t() {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    warp_dpp_sync();   // S29: one-time device-symbol sync before a kernel that uses warp_sum/warp_max
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.

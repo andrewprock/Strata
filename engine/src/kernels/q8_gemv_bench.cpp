@@ -158,6 +158,48 @@ static void bell_bench(int iters) {
     cudaFreeHost(h_src);
 }
 
+// S31 --gridstall: the gfx1201 dispatch-stall screen for the V620 (grid_pad.hpp).  An idle kernel
+// (one float store per block, no sync in the probe call) timed at neighbours of block counts that
+// are multiples of 256, plus the 65536-work-item neighbour at 2048 with a 32-thread block.  A fixed
+// ~10 us jump on the multiple is the report's signature; "hidden above ~2048 blocks" should make
+// the jump vanish there.  Launch shape only - bitwise-safe by construction.
+static void grid_stall_probe(int iters) {
+    float* out = nullptr;
+    ck(cudaMalloc(&out, 4096 * 4), "grid probe out");
+    cudaStream_t st;
+    ck(cudaStreamCreate(&st), "stream");
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    struct S { int blocks, threads; };
+    static const S SIZES[] = {
+        {255, 128}, {256, 128}, {257, 128},
+        {511, 128}, {512, 128}, {513, 128},
+        {767, 128}, {768, 128}, {769, 128},
+        {1023, 128}, {1024, 128}, {1025, 128},
+        {1535, 128}, {1536, 128}, {1537, 128},
+        {2047, 128}, {2048, 128}, {2049, 128},
+        {2047, 32}, {2048, 32}, {2049, 32},
+    };
+    std::printf("grid_stall_probe: idle kernel, %d iters per size (a fixed jump at a 256-multiple is the stall)\n", iters);
+    for (const S& s : SIZES) {
+        for (int i = 0; i < 30; ++i) K::native_grid_stall_probe(out, s.blocks, s.threads, st);
+        ck(cudaDeviceSynchronize(), "warm sync");
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) K::native_grid_stall_probe(out, s.blocks, s.threads, st);
+        cudaEventRecord(e1, st);
+        ck(cudaEventSynchronize(e1), "sync");
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("  blocks=%4d thr=%3d: %8.2f us/call%s\n", s.blocks, s.threads, ms * 1000.0 / iters,
+                    s.blocks % 256 == 0 ? "  <-- 256-multiple" : "");
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
+    cudaFree(out);
+}
+
 int main(int argc, char** argv) {
     std::vector<int> cols = {1, 2, 3, 4, 6};
     int iters = 50;
@@ -165,6 +207,8 @@ int main(int argc, char** argv) {
     bool packed = false;   // --packed: time the registered packed copies (STRATA_Q8_PACKED=1 path) and check bitwise
     bool parity = false;   // --parity: every column of a multi-column call is bitwise the single-column call on it
     bool bell = false;   // --bellbench: the router-ring pair decomposition (plan + doorbell publish)
+    bool vdrdiff = false;   // --vdrdiff: the S30 VDR=4 screen arm (time it, then max rel diff vs the VDR=2 reference)
+    bool gridstall = false;   // --gridstall: the gfx1201 dispatch-stall probe (grid_pad.hpp) on this card
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cols" && i + 1 < argc) cols = ints(argv[++i]);
@@ -173,6 +217,8 @@ int main(int argc, char** argv) {
         else if (a == "--packed") packed = true;
         else if (a == "--parity") parity = true;
         else if (a == "--bellbench") bell = true;
+        else if (a == "--vdrdiff") vdrdiff = true;
+        else if (a == "--gridstall") gridstall = true;
     }
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "props");
@@ -180,6 +226,10 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     if (bell) {
         bell_bench(iters >= 2 ? iters * 6 : 300);
+        return 0;
+    }
+    if (gridstall) {
+        grid_stall_probe(iters >= 2 ? iters * 6 : 300);
         return 0;
     }
     for (const Shape& s : SHAPES) {
@@ -240,6 +290,27 @@ int main(int argc, char** argv) {
             const double us = 1000.0 * ms / iters, gbs = bytes / (us * 1e3);
             std::printf("  %d col%s: %8.1f us  %7.1f GB/s%s\n", c, c == 1 ? " " : "s", us, gbs,
                         bw > 0 ? (" = " + std::to_string((int) (100 * gbs / bw + 0.5)) + "% of bw").c_str() : "");
+if (vdrdiff) {   // S30: the VDR=4 screen arm - the same timing loop as the VDR=2 reference above, then the parity gate
+                cudaEventRecord(e0, st);
+                for (int i = 0; i < iters; ++i) K::native_q8_0_mmvq_vdr4(w[i % copies], xq, y2, s.n_in, s.n_out, c, st);
+                cudaEventRecord(e1, st);
+                ck(cudaEventSynchronize(e1), "sync");
+                cudaEventElapsedTime(&ms, e0, e1);
+                const double us4 = 1000.0 * ms / iters, gbs4 = bytes / (us4 * 1e3);
+                std::printf("        vdr4: %8.1f us  %7.1f GB/s%s\n", us4, gbs4,
+                            bw > 0 ? (" = " + std::to_string((int) (100 * gbs4 / bw + 0.5)) + "% of bw").c_str() : "");
+                std::vector<float> a((size_t) s.n_out * c), b((size_t) s.n_out * c);
+                ck(cudaMemcpy(a.data(), y, a.size() * 4, cudaMemcpyDeviceToHost), "y down");
+                ck(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost), "y2 down");
+                double maxrel = 0;
+                for (size_t k = 0; k < a.size(); ++k) {
+                    const double diff = std::fabs((double) a[k] - (double) b[k]);
+                    const double base = std::max(std::fabs((double) a[k]), 1e-30);
+                    maxrel = std::max(maxrel, diff / base);
+                }
+                std::printf("        vdr4 vs vdr2: max rel diff %.3e %s\n", maxrel, maxrel <= 2e-3 ? "(within 2e-3)" : "(EXCEEDS 2e-3)");
+                if (maxrel > 2e-3) { std::printf("q8_gemv_bench: vdr4 parity failed\n"); return 1; }
+            }
             if (parity && c > 1) {   // S27: the multi-column invariant under any env arm (STRATA_Q8_ROWS/NW)
                 void* xq1 = nullptr;
                 ck(cudaMalloc(&xq1, K::native_q8_1_bytes(s.n_in, 1)), "xq1 alloc");
