@@ -109,3 +109,13 @@ Full one-line verdicts (including the TG-side and serving-side rejections): migr
 
 Current generation-6 tier medians (PP/TG): 1061.6/103.6, 1054.8/99.6, 1048.4/94.7, 1037.8/93.7 -
 first configuration over 1000 PP at every tier. Full history: migration doc section 5.
+
+## External review cross-reference (2026-11-29)
+
+From the repo review in tg-speedup-plan.md ("External review"), the PP campaign gains two
+items: (a) the MoE rows-abreast K walk (llama.cpp r334/PR #338, quantized MUL_MAT_ID
+1.26-1.32x at n=1..8 on a V620, bit-identical, RDNA2-gated) - it is the design candidate 3
+carries into the TG campaign's expert-GEMM work and applies to the PP-side expert GEMM the
+same way; (b) the RDNA2 FA tile-cap removal (llama.cpp block 05: prefill FA tiles 1.3-2.15x
+on RDNA2) plus yue2's GQA-paired split-KV decode (429 GB/s, 84% of peak, same V620) - check
+Strata's QSA attention for per-Q-head KV re-reads before writing a FA campaign plan.

@@ -690,3 +690,53 @@ per-(layer, group) 1-block plan kernel with the doorbell publish into one launch
   epilogue; VRAM hits (9.4 ms) remains the largest single stage.
 Queue after this: candidate 2 (plan+bell consolidation, +1-3%), candidate 3 (expert-GEMM tile
 retune - PP campaign, TG lever #2, +5%), candidate 4 (grouped small-grid GEMV, +0.5-1.5%).
+
+## External review (2026-11-29): ~/git/llama-cpp-rdna-boosts + ~/git/yue2-rocm-v620
+
+Reviewed the two repos the user pointed at. The llama.cpp patch set (fork 919794500, tip r367,
+18 blocks) is RDNA-tuned llama.cpp for the same model family; two of its RDNA2 items were
+validated on a V620 by the block contributor (r334, PR #338 - their V620, not the released
+tree, and no RDNA2 device in that maintainer's fleet). YuE2 is a music model; its kernels are
+not reusable but it carries one hard gfx1030 fact. What transfers to Strata:
+
+1. **MoE rows-abreast K walk** (block 10, `GGML_CUDA_MOE_ROWS_ABREAST`, hunks in
+   patches/0010 ~22480-22560). Quantized MUL_MAT_ID **1.26-1.32x at n=1..8 on the V620**,
+   bit-identical (each row's K-blocks stay in the same order, so partial sums are unchanged).
+   RDNA2-only compile gate. The loop walks K-blocks once with all rows side by side instead of
+   an item loop with a divide per (row, K-block): the weight K-block is read once and reused
+   across rows, and activations for all rows stay hot. This is a proven design for the expert
+   GEMM side of candidate 3 - candidate 3 moves up the queue carrying it.
+2. **Q8_0 VDR 2->4** (block 07): 2-4 blocks through one integer chain before one
+   scale/convert/fma. Exact by bound (|dot| <= 16*31*127 * scale < 2^22 in int32) - the same
+   exactness class as rows1. A candidate for the dense q8 GEMV inner loop and the 53-62% of
+   peak gap stage 2 closed on; needs the --parity route before any default.
+3. **Grid-stall pad** (r226, issue #277): a fixed ~10 us stall when a grid dimension is a
+   multiple of 256, hidden above ~2048 blocks; pads the grid by one block when the shape hits
+   the multiple. Bitwise-safe (launch shape only). Cheap screen for Strata's mid-size grids
+   (expert GEMMs, cache gathers).
+4. **RDNA2 FA tile-cap removal** (block 05) + yue2's GQA-paired split-KV decode (429 GB/s =
+   84% of peak on the same V620, both Q heads of a KV head in one block): prefill-side 1.3-2.15x
+   on RDNA2 tiles; the decode side says check whether Strata's QSA decode re-reads KV per Q
+   head. PP campaign item with a TG-side check.
+5. **Adaptive MTP draft depth** (block 02): controller sets draft depth from acceptance
+   (clamp 15). Strata runs fixed --spec 5. A separate acceptance/latency campaign, not a
+   per-window TG lever - parked.
+6. **bf16 emulation on gfx1030** (yue2, measured): emulated bf16 GEMV 29.9 GB/s vs fp16
+   262 GB/s (~9x). Check whether any Strata hot path computes emulated bf16 (the hc-read
+   kernels read uint16 weights; the router projection's ~104 GB/s effective looks
+   small-launch-latency, not bf16-bound - unconfirmed static reading).
+
+Not applicable: WMMA iu8 verify family (RDNA4-only), graph replay width 16 (llama.cpp graph
+capture), BF16 KV (Strata runs int8 KV), UMA GTT expert store (APU), ternary weights, narrow
+one-warp RMS_NORM (needs ncols <= 128; Strata's norms are 2560-wide), MOE_HOST_POOL transport
+ladder (llama.cpp host-pool architecture, no Strata equivalent).
+
+Revised queue:
+1. Candidate 3 (expert-GEMM tile retune) - now armed with the rows-abreast K-walk design
+   (1.26-1.32x bit-identical on a V620 at n=1..8). Compare Strata's expert kernel loop against
+   it first; tile retune only if the loop shape is already right.
+2. Cheap screens: grid-stall pad (bitwise-safe), q8_0 VDR-style inner loop (parity-gated).
+3. Router fusion (proj+topk, ~25 us/layer for 2.6 MB, +2-2.5% TG estimate).
+4. Candidate 4 (grouped small-grid GEMV, +0.5-1.5%).
+5. Parked: adaptive MTP depth; GQA-paired QSA decode check (whether Strata re-reads KV per
+   Q head) as a five-minute read before deciding.
