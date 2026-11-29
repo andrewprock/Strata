@@ -548,3 +548,63 @@ nw1/r2 at c7-8 are worth +5-15% per kernel. Closing the campaign as adopted: sta
 weight repacking is the packed path, measured no-effect; cross-block activation reuse would need
 persistent blocks), not a knob - re-open only with new hardware evidence or a gfx12-class layout
 port.
+
+## Inner-loop re-review (2026-11-29): copies, level-pushing, V620 arch - the candidate list
+
+Re-review of the decode inner loop for throughput: fewer copies, work hoisted a level or two up,
+V620-specific fixes. Baseline is the 11-29 gate re-run: 36.88 ms/window (32k, avg 3.92 tok/w),
+GPU stages (avg T 4.27): routed expert GEMMs ("VRAM hits") 9.62, dense/head Q8_0 slice ~10-12,
+plan+bell 4.74, GDN scan 3.50, attention ~3.1, waits/copy/combine ~2.7; plus draft 4.00,
+commit/emit 0.51, per-layer host 2.59 (outside the GPU). Hardware: 72 CUs, wave64, no matrix
+cores, LDS 64 KB/workgroup (128 KB/CU shared with the 16 KB vector L1).
+
+Already fused or gated (do not redo): the q8_1 image is quantized once per layer and shared
+(q8+qkv/q-idx, q8+kv-idx, qdedup); fuse_wait folds the plan+CPU waits; sh_fork overlaps the shared
+expert; PDL dependent launches; fuse_hits folds hit counts into the combine; conv+ab fusion exists
+opt-in; the doorbell x publish is residency-gated (elementwise.cu:329 - the x copy over PCIe runs
+only on layers with a non-resident routed expert; ids + doorbell always go).
+
+Candidates, ranked by (estimated TG x confidence / effort):
+
+1. LDS-staged persistent dense GEMV (lab STRATA_Q8_LDS). The flagship. Persistent grid (~1-2
+   waves: 72 CU x 8 blocks x 256 thr), each block stages its activation chunk in LDS once, then
+   sweeps the rows it owns (grid-stride), applying the chunk to every row before the next chunk.
+   Kills the per-block activation re-read (the 2.1-2.3 TB/s c8 ceiling from the stage-2 screen):
+   head c8 goes 5.1 GB of L2 traffic -> ~G x 23 KB (~15-25 MB); qkv c4 105 MB -> ~50 MB. Also
+   attacks the c2-5 regime, which is latency-bound (the NW=8-neutral result): LDS hits (~30 cyc)
+   replace the L2 round trip in the per-thread load chain. Bitwise-exact: per-row thread->block
+   mapping, accumulation order, warp_sum and the cross-warp tree stay the rows1 layout; only the
+   load path changes. Screenable in q8_gemv_bench --parity. Shapes in order of win: head
+   2560->248320 (biggest n_out/G), QSA q 12288, qkv 10240, GDN gate 6144, out-proj/shared 2560.
+   Estimate: dense slice 10-12 ms at 53-62% -> 75-85% saves ~2.5-3.5 ms/window = +6-9% TG.
+   Effort: one kernel template + launcher gate, one session to first numbers.
+2. plan+bell consolidation (4.74 ms/window, 13%). Per layer: resident_plan (one block, O(n^2)
+   in shared, verify_kernels.cu:1754) + doorbell_publish_res (one block, 1024 thr) + the waits.
+   Two tiny launches + fences x 108 layers. Fuse the plan into the router/topk epilogue (ids are
+   already there) and/or the publish into the plan kernel (it computes what the publish needs);
+   the waits stay. Realistic +1-3% TG. Medium confidence - part of the 4.74 is serial
+   dependency, not launch overhead.
+3. Routed-expert GEMM tile retune (the PP thread, now quantified as TG lever #2): 9.62 ms/window
+   at ~4.9 us per expert group. The i8_expert tiles were tuned on a 6700 XT; a V620 pass
+   (72 CU, wave64) at +20% saves ~1.9 ms = ~+5% TG. Same bench-first protocol, expert_parity
+   for bitwise.
+4. Small-grid grouped GEMV for the latency-bound shapes (HC up 21-31%, shared 39-47%, QSA k/v
+   42%): batch hc0/hc1 up (+ shared gate/up) into one grouped launch - shared grids, one launch
+   less per layer, more blocks resident. The stage-2 screen showed small grids need wide blocks
+   (NW=1 collapses HC down), so the grouped kernel keeps 256-thread blocks. Est +0.5-1.5% TG,
+   cheap kernel.
+5. Combine into the expert GEMM epilogue (skip the expert-output buffer + the combine kernel):
+   saves a copy+pass but CHANGES accumulation order - not bitwise, needs the quality sign-off
+   route like a pack re-quant. Only if 1-4 leave headroom.
+6. Draft (4.00 ms/window, critical path: the next window cannot start before it): check whether
+   mtp.draft_long reuses the same dense GEMV kernels (then candidate 1 helps it for free) and
+   whether the draft head (draft-vocab subset) has the same shape. Profiling split first.
+
+Cheap env screens before any code (one boot each, parking off, tier A/B if a wash is not enough):
+STRATA_FUSE_CONVAB=1 (the conv+ab fusion, measured -0.3% on gfx1201 only - untested on V620,
+where the a/b dot chain may weigh differently), STRATA_DOORBELL_STORE=1 (the #649 stored ring -
+one store instead of a PCIe read-modify-write per layer; no V620 disposition in the notes).
+
+Order: the two env screens -> candidate 1 (bench-first with --parity, then tier A/B) ->
+candidates 2-4 as the screen results dictate. Candidate 3 stays in the PP campaign unless the
+user wants it pulled forward - it is TG-relevant and quantified now.
