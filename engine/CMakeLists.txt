@@ -853,6 +853,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(q8_gemv_bench src/kernels/q8_gemv_bench.cpp)
     target_include_directories(q8_gemv_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q8_gemv_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+# S32 (screen): the gr_down shape in both dtypes - emulated bf16 vs f16 at load, same binary
+    add_executable(gr_dtype_microbench EXCLUDE_FROM_ALL src/kernels/gr_dtype_microbench.cpp)
+    target_include_directories(gr_dtype_microbench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gr_dtype_microbench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     # EXPDEC (docs/EXPERTDEC.md): the grouped experts' default kernels against STRATA_EXPDEC=1 at T = 1..4, bit for bit
     # and in microseconds, on synthetic blobs read cold from DRAM
     add_executable(expdec_bench EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)
