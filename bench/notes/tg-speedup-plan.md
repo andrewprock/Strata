@@ -981,3 +981,7 @@ delta - the flag's default must read bf16 activations.
 Queue after this round: (1) f16-at-load IMPLEMENTATION (flag + load conversion + gr kernel pair +
 parity + ab_engine + tier sweep) - the gate question is answered, this is the next project;
 (2) router fusion (proj+topk, +2-2.5% TG est.); (3) grouped small-grid GEMV; (4) tile retune.
+
+Tier-run harness now versioned: bench/scripts/strata_tier_ab.sh (env-parameterized, counterbalanced
+boots, EXE= and KEY=VAL arm specs, VRAM-drain guard, per-run logs <outprefix>-<boot>-<A|B>.log).
+The DPP run above was executed with its /tmp prototype; future adoptions (f16 next) use this one.
