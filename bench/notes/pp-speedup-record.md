@@ -190,3 +190,40 @@ PP queue after this dive: (1) GDN chunk-scan port research (novel, largest phase
 gate+up+GLU fusion check + the V620 tile retune, (3) attention/occupancy cap review,
 (4) gr.cu dtype check, (5) grid-stall screen. The prior open threads (i8 expert tile retune,
 scalar GDN recurrence research, STRATA_RDNA2_SGEMM measurement, hugepages/memlock) all stand.
+## External deep dive 2 (2026-11-29): flash-attention-rdna2, v620, rdna2-vllm-rocm7, 1-bit-turbo
+
+PP-side nuggets from the second review round; the TG-side notes are in tg-speedup-plan.md.
+
+**flash-attention-rdna2** (exact HIP FlashAttention for gfx1030 on v_dot2_f32_f16, measured on
+an RX 6800 XT):
+- Prefill forward per-stage profile (causal S=8192, 32.08 ms): K/V loads 15.7%, GEMM1 35.7%,
+  softmax 4.4%, P->LDS 7.7%, GEMM2 36.4%. The two GEMMs are 72% of the time and run on v_dot2
+  (no matrix cores on RDNA2); raw v_dot2 issue ceiling ~36.9 TFLOP/s at 2.0 GHz, their kernel
+  reaches 19.8 (55%), pure-MAC mix 28.7. A QSA attention family at 26% of PP that spends its
+  GEMM time near 55% of the issue ceiling has measured headroom - but note our rejected-table
+  lesson: micro-bench wins in this family did not transfer in-engine (DOT2).
+- The techniques that paid on this arch: ISA-level work via rga.exe (DPP reductions instead of
+  __shfl_xor -> ds_bpermute_b32; half2-packing before LDS writes); warp-specialized loader and
+  compute waves overlapping (no cp.async on gfx1030, loaders stage through registers). The
+  techniques that did NOT pay: small occupancy tiles (-35%), GQA reuse inside a block (0%),
+  K/V register prefetch (0% - Infinity Cache bandwidth-bound at 1.7 TB/s, matching our own
+  stage-2 conclusion on the activation stream).
+- Not applicable to us: cp.async/TMA/TMEM/wgmma/FP8 tensor paths.
+
+**rdna2-vllm-rocm7:** RDNA2's 64 KB LDS cap aborts triton prefill attention at BLOCK_M=128
+(80 KB required) - anything we size against LDS must stay under 64 KB per workgroup on
+gfx1030. The repo is otherwise a build recipe; the opengfx1030/vllm-rdna fork it builds carries
+rdna_hybrid_w4a16 and skinny-GEMV decode kernels we have not reviewed.
+
+**v620 (~/git/v620):** CI build infra only. Pointer: Hipfire (Kaden-Schutt/hipfire beta) claims
+custom tuned RDNA2 kernels - unreviewed reference.
+
+**llama.cpp-1-bit-turbo:** RotorQuant KV (3/4-bit rotated quant, ICLR 2026) is a quality-
+changing KV-compression lever below our int8 KV (parked pending sign-off; their in-tree
+flash-attention-over-quantized-KV is the existence proof). EAGLE3/PHANTOM-X speculation and
+1-bit models: not applicable.
+
+PP queue additions: the ISA-level screening method (rga.exe instruction counts + a variant
+stand with gates, reject-if-not-faster) is the review's biggest process export; fold it into
+the attention and GEMM loops' research. The DPP-reduction and polynomial-exp items are recorded
+in the TG plan; both touch PP kernels too (attention softmax, dense projections' reductions).

@@ -740,3 +740,51 @@ Revised queue:
 4. Candidate 4 (grouped small-grid GEMV, +0.5-1.5%).
 5. Parked: adaptive MTP depth; GQA-paired QSA decode check (whether Strata re-reads KV per
    Q head) as a five-minute read before deciding.
+
+## External review 2 (2026-11-29): v620, rdna2-vllm-rocm7, flash-attention-rdna2, llama.cpp-1-bit-turbo
+
+Second round of repo reviews. flash-attention-rdna2 is the strongest source (exact HIP
+FlashAttention for gfx1030, built from scratch on v_dot2_f32_f16, measured on an RX 6800 XT
+- same silicon class as the V620). The other three are build recipes, a vLLM fork pointer,
+and a 1-bit llama.cpp fork. What transfers:
+
+**flash-attention-rdna2 (kernels/, PLAN.md):**
+1. **`__shfl_xor` compiles to `ds_bpermute_b32` (an LDS op) on HIP - they replaced it with DPP
+   and won.** Generic, bitwise-identical, and our kernels use cross-lane reductions in the q8
+   GEMV (warp_sum, the cross-warp pass), the norms and top-k. Cheap screen candidate.
+2. **Polynomial exp() on FMA instead of `v_exp_f32`**: the transcendental is quarter-rate on
+   RDNA2 while FMA is full rate (FA-4's trick, transfers directly). Changes ulps -> parity route
+   needed; targets the attention softmax family.
+3. **Packing pairs into half2 before an LDS write** removed 32 `v_perm` from the hot PV loop.
+   Same class of trick anywhere we stage blocks through LDS.
+4. Their decode attention (paged KV, GQA 4, ctx 32768) runs at **505-528 GB/s = 99% of HBM
+   bandwidth**; prefill forward reaches 19.8 of 36 TFLOP/s (55% of the v_dot2 issue ceiling,
+   target 68%). A decode attention at 99% of peak says the ceiling exists - our QSA decode
+   stages have headroom.
+5. Negative results, measured (PLAN.md §7): small tiles for occupancy -35%; GQA reuse inside
+   a block 0%; K/V register prefetch 0% (Infinity Cache bandwidth-bound at 1.7 TB/s - the same
+   conclusion stage 2 reached for the dense GEMV's activation stream); BR 160/192 at BC=32
+   -13%. Their 14.2->17.1 TFLOP/s wins came from ISA-level work (`rga.exe` dumps), not from
+   tile-size searches. Methodology worth copying: a lab stand with one build, template-parameter
+   variants, and gates where "green but same time" means reject.
+6. Per-stage FA forward profile (causal S=8192): loads 15.7%, GEMM1 35.7%, softmax 4.4%,
+   P->LDS 7.7%, GEMM2 36.4%.
+
+**rdna2-vllm-rocm7:** RDNA2's 64 KB LDS is a hard wall for triton prefill attention
+(BLOCK_M=128 needs 80 KB and aborts; they cap at BLOCK_M=64). Corroborates the LDS budget we
+already work within. Pointer for later: the opengfx1030/vllm-rdna fork carries
+`rdna_hybrid_w4a16` and skinny-GEMV decode paths (code not in this repo).
+
+**v620 (~/git/v620):** build infra (CI images for vLLM/llama.cpp/Strata on ROCm 7). No kernel
+tuning, but it points at Hipfire (Kaden-Schutt/hipfire, beta - a RDNA2 engine with custom tuned
+kernels) as another possible reference; unreviewed.
+
+**llama.cpp-1-bit-turbo:** 1-bit Q1_0_G128 models, RotorQuant KV, EAGLE3/PHANTOM-X
+speculators. Not applicable to iq3_s, except: **RotorQuant KV** (3/4-bit Planar/IsoQuant,
+ICLR 2026) is a quality-changing KV lever below our int8 KV - parked pending user sign-off,
+with their in-tree FA-over-quantized-KV as the existence proof. Speculator alternatives are
+app-level, parked like adaptive MTP depth.
+
+Queue additions: cross-lane reduction DPP screen (bitwise-identical, cheap, touches the q8
+GEMV's hottest reduction); polynomial-exp softmax (parity-gated); LDS half2-packing where we
+stage through LDS. Everything else slots into the existing queue.
