@@ -52,6 +52,18 @@ below as it is measured, same discipline as the migration doc's experiments.
 - Re-certification (11-27, parking off, med-of-2 counted): arms A and C re-run over the full
   tier - TG +3.9/+1.4/+6.2/+3.1%, PP neutral. The adoption stands under the correct protocol
   (migration doc §6.41; both rows are in the migration story table).
+- Inner-loop re-review (11-29, full section at the end): the per-window GPU budget is dense/head
+  Q8_0 ~10-12 ms, routed expert GEMMs 9.62, plan+bell 4.74, GDN scan 3.50, attention ~3.1,
+  waits/copy/combine ~2.7, plus the 4.00 ms draft on the critical path. Open queue, ranked:
+  (a) LDS-staged persistent dense GEMV (a `STRATA_Q8_LDS` lab knob, bitwise-safe design) - est.
+  +6-9% TG; (b) plan+bell consolidation (fuse the plan kernel into the router/topk epilogue,
+  the publish into the plan kernel) - +1-3%; (c) expert-GEMM tile retune for V620 (the PP thread,
+  now quantified as TG lever #2); (d) grouped small-grid GEMV for the latency-bound shapes
+  (HC up runs at 21-31% of peak) - +0.5-1.5%; (e) combine into the expert-GEMM epilogue - NOT
+  bitwise, parked pending sign-off; (f) draft profile split (rides (a) if the drafter reuses
+  the same kernels). Screens first (this session): `STRATA_FUSE_CONVAB=1` (measured -0.3% on
+  gfx1201 only, untested here) and `STRATA_DOORBELL_STORE=1` (#649, no V620 disposition) -
+  3-arm counterbalanced tier A/B, shared ref arm.
 ## The per-token budget
 
 Read from `engine/src/split/src/{engine.cu, moe.cuh, dense.cuh, qdot.cuh, iqdot_hip.cuh, model.cpp}`,
@@ -608,3 +620,16 @@ one store instead of a PCIe read-modify-write per layer; no V620 disposition in 
 Order: the two env screens -> candidate 1 (bench-first with --parity, then tier A/B) ->
 candidates 2-4 as the screen results dictate. Candidate 3 stays in the PP campaign unless the
 user wants it pulled forward - it is TG-relevant and quantified now.
+
+Screen results (2026-11-29, same session): 3-arm counterbalanced tier A/B (ref / +CONVAB /
++DOORBELL, 2 rounds reversed boot order, pass 1 soak, med of 4 counted passes, parking off,
+daily-config lineage, /tmp/loop-tier.sh -> bench/scripts/loop-tier.sh):
+
+- STRATA_FUSE_CONVAB=1: 16k -0.4%, 32k +0.5%, 64k -1.4%, 128k -0.5%. Wash, same sign pattern as
+  gfx1201's -0.3%. NOT adopted (stays default-off).
+- STRATA_DOORBELL_STORE=1: 16k -1.4%, 32k -1.9%, 64k +0.8%, 128k +0.3%. Wash with a slight
+  negative lean at short context. NOT adopted (stays default-off).
+- PP flat in every arm (+/-0.2%) - the runs are comparable. Neither flag has a V620 disposition
+  left open; both are closed with tier numbers.
+
+Next: candidate 1, the LDS-staged persistent dense GEMV (bench-first with --parity, then tier A/B).
