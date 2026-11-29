@@ -1354,6 +1354,96 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
+// S28 STRATA_Q8_PERSIST (lab, default 0): a persistent grid - a few row groups per SM, each block
+// grid-striding over the rows - instead of one row group per block. Every row keeps the rows1
+// layout's per-thread block order, warp_sum and cross-warp reduction, so the outputs stay bitwise
+// the single-column kernel's. Screened 2026-11-29 (q8_gemv_bench, --parity identical in every arm):
+// it LOSES at the engine's 2-5 column mix on every variant tried (plain, #pragma unroll 2 on the
+// k-iterations, a software-pipelined load chain; rows1 and rows2; with and without the staging).
+// The one-shot kernel's hardware block turnover already hides the per-row latency and schedules the
+// weight loads better than the in-block row loop does; a staged activation set costs occupancy
+// (2-3 blocks/CU) and only pays at 7-8 columns (rows2 + staging: qkv +8.6%, q +9.3%, head +12.3%),
+// the same wide-column class the S27 screen mapped. Kept merged default-off for wide-window and
+// lookup-heavy configs, where the operating mix moves toward 7-8 columns.
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool LDS = false>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 2))
+__global__ void native_mmvq_persist_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
+                                           int n_in, int n_out) {
+    const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
+    float* STRATA_PDL_RESTRICT y = y_;
+    constexpr int BPI = F::BPI * NW / WARPS;
+    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    extern __shared__ __align__(16) char s_raw[];
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
+    const int kbx0 = tid / F::T;
+    const int kqs = F::kqs(tid);
+    pdl_trigger();
+    pdl_wait();
+    if constexpr (LDS) {   // the activation set, staged once for the whole row loop
+        Q81Block* s_x = reinterpret_cast<Q81Block*>(s_raw);
+        for (int e = tid; e < blocks_per_row * NCOLS; e += NW * WARP) {
+            const int b = e % blocks_per_row, j = e / blocks_per_row;
+            s_x[std::size_t(j) * blocks_per_row + b] = x[std::size_t(j) * x_stride + b];
+        }
+        __syncthreads();
+    }
+    for (int row0 = ROWS * int(blockIdx.x); row0 < n_out; row0 += ROWS * int(gridDim.x)) {
+        float tmp[NCOLS][ROWS] = {};
+        for (int kbx = kbx0; kbx < blocks_per_row; kbx += BPI) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        tmp[j][i] += F::apply(wv, LDS ? reinterpret_cast<const Q81Block*>(s_raw) + std::size_t(j) * blocks_per_row + kbx
+                                                      : x + std::size_t(j) * x_stride + kbx, kqs);
+                }
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+            if constexpr (TS) {   // no return here: warp 0 keeps grid-striding (unlike the one-shot kernel)
+                constexpr int V = NCOLS * ROWS, P = s26ts::pow2_ceil(V);
+                float v[P];
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                        for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+                        v[j * ROWS + i] = tmp[j][i];
+                    }
+#pragma unroll
+                for (int k = V; k < P; ++k) v[k] = 0.0f;
+                const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+                const int k = s26ts::tsum_token<P>(int(threadIdx.x));
+                const int j = k / ROWS, i = k % ROWS;
+                if (int(threadIdx.x) == s26ts::tsum_lane<P>(k) && k < V && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = sum;
+            } else {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                        for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+                        tmp[j][i] = warp_sum(tmp[j][i]);
+                        if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+                    }
+            }
+        }
+        __syncthreads();   // before the next row group overwrites partial[]
+    }
+}
+
 // MODEL-UPDATE: the dense Q8_0 projections of Unsloth's files (all of attention, SSM and the shared expert are Q8_0
 // there) take one row per block where that was measured faster - the same per-row sums and reduction as two rows per
 // block (each row its own partials), so every output is the same bits.  q8_gemv_bench, 2-4 columns:
@@ -1709,6 +1799,54 @@ void launch_multi_rows1(const typename F::Block* w, const Q81Block* x, float* y,
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, (const typename F::Block*) nullptr, (float*) nullptr);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, (const typename F::Block*) nullptr, (float*) nullptr);
 }
+
+// S28 STRATA_Q8_PERSIST (lab, default 0): 1 = persistent grid at ROWS 1, 2 = it plus the
+// activation set staged in shared memory once per block, 3 = persistent grid at ROWS 2,
+// 4 = that plus the staging. The persistent kernel above takes ROWS and the LDS flag as
+// compile-time constants; this helper maps the runtime mode onto them.
+static int q8_persist_env() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_Q8_PERSIST");
+        const int n = v ? std::atoi(v) : 0;
+        return n >= 1 && n <= 4 ? n : 0;
+    }();
+    return m;
+}
+// The persistent launch, rows1-style. Only the dense Q8_0 rows1 shapes and NW = WARPS: the bitwise
+// property rides on the per-thread block order, which is tied to BPI and the 4-warp layout.
+// Returns false when the arm does not apply, so the caller falls through to the ordinary launch.
+template<typename F, int NCOLS, int NW, int ROWS>
+bool launch_persist_rows1(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s, int mode) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>> || NW != WARPS) {
+        (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) s; (void) mode;
+        return false;
+    } else {
+        const int blocks_per_row = n_in / F::DIV;
+        std::size_t smem = 0;
+        if (mode == 2) {
+            const std::size_t bytes = std::size_t(blocks_per_row) * NCOLS * sizeof(Q81Block);
+            if (blocks_per_row > 192 || bytes > std::size_t(48) * 1024) return false;   // outside the LDS budget
+            smem = bytes;
+        }
+        static const int sms = [] {
+            int n = 0;
+            if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) (void) cudaGetLastError();
+            return n > 0 ? n : 72;
+        }();
+        int groups = int((std::size_t(n_out) + ROWS - 1) / ROWS);
+        const int cap = sms * (ROWS <= 2 ? 4 : 2);   // matches the launch_bounds occupancy
+        if (groups > cap) groups = cap;
+        const dim3 threads(WARP, NW);
+        if (s26_tsum_on()) {
+            if (smem != 0) launch_pdl(native_mmvq_persist_kernel<F, NCOLS, NW, ROWS, true, true>, dim3(unsigned(groups)), threads, smem, s, w, x, y, n_in, n_out);
+            else launch_pdl(native_mmvq_persist_kernel<F, NCOLS, NW, ROWS, true, false>, dim3(unsigned(groups)), threads, smem, s, w, x, y, n_in, n_out);
+        } else {
+            if (smem != 0) launch_pdl(native_mmvq_persist_kernel<F, NCOLS, NW, ROWS, false, true>, dim3(unsigned(groups)), threads, smem, s, w, x, y, n_in, n_out);
+            else launch_pdl(native_mmvq_persist_kernel<F, NCOLS, NW, ROWS, false, false>, dim3(unsigned(groups)), threads, smem, s, w, x, y, n_in, n_out);
+        }
+        return true;
+    }
+}
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1740,6 +1878,12 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         // No NW x ROWS cross arms: an NW arm runs at ROWS=1, a ROWS arm at NW=WARPS.
         if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
             const int rr = q8_rows_env(), nw = q8_nw_env();
+            // S28 STRATA_Q8_PERSIST screen arm first (the stage-2 ROWS/NW overrides stay below it)
+            const int pm = q8_persist_env();
+            if (pm >= 1 && pm <= 4) {
+                if (pm <= 2) { if (launch_persist_rows1<F, NCOLS, WARPS, 1>(w, x, y, n_in, n_out, s, pm)) return; }
+                else if (launch_persist_rows1<F, NCOLS, WARPS, 2>(w, x, y, n_in, n_out, s, pm - 2)) return;
+            }
             if (rr == 2 || rr == 4 || nw == 1 || nw == 2 || nw == 8) {
                 if (nw == 0 || nw == WARPS) {
                     if (rr == 2) { launch_multi_rows1<F, NCOLS, WARPS, 2>(w, x, y, n_in, n_out, s); return; }

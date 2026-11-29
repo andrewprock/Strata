@@ -633,3 +633,32 @@ daily-config lineage, /tmp/loop-tier.sh -> bench/scripts/loop-tier.sh):
   left open; both are closed with tier numbers.
 
 Next: candidate 1, the LDS-staged persistent dense GEMV (bench-first with --parity, then tier A/B).
+
+Candidate 1 verdict (2026-11-29, same session): the LDS-staged persistent dense GEMV is SCREENED
+AND CLOSED - it does not clear the bar. Implemented as STRATA_Q8_PERSIST (lab, default off) in
+native_mmvq.cu: a persistent grid (SM x 4 row groups, launch_bounds as the one-shot kernel) whose
+blocks grid-stride over the rows, rows-outer/k-inner so every row keeps the rows1 per-thread block
+order, warp_sum and cross-warp reduction (bitwise; --parity identical, 69/70 checks per arm); mode
+2/4 add the activation set staged once per block in dynamic shared memory (gated <= 48 KiB).
+
+- Screen (q8_gemv_bench --bw 672 --iters 50, cols 1-8, pass 1 discarded): the persistent grid LOSES
+  at the 2-5 column mix everywhere. rows1 plain: -28 to -74%; rows2 plain: -8 to -25%; + staging:
+  -7 to -35% (and -55 to -86% at 8 columns: the staging costs 2-3 blocks/CU of occupancy).
+- Three codegen variants tried on the k-loop (plain, #pragma unroll 2, a software-pipelined one-ahead
+  weight prefetch): unroll 2 spills at 4+ columns (-95 to -344%), the pipeline loses another ~25%
+  over plain. The one-shot kernel's compiler-scheduled plain loop wins - the hardware block turnover
+  (a retiring block is replaced the cycle its reduction ends, with no barrier) already provides the
+  latency hiding the in-block row loop was meant to add, and schedules the weight loads better.
+- The one measured positive: rows2 (+/- staging) at 7-8 columns, qkv +3.4/+8.6%, q +3.5/+9.3%,
+  head +4.7/+12.3% - the same wide-column class the S27 ROWS/NW arms mapped, worth ~+0.1-0.3% TG
+  under a gated c>=7 policy at the operating mix (avg 3.92 tok/window). Below the noise bar, as before.
+- Disposition: keep the kernel merged, off by default (it is the only bitwise-safe c>=7 lever found;
+  a wide-window or lookup-heavy config moves the mix toward 7-8 columns where it wins). The
+  candidate's premise - that per-block activation re-reads are attackable by persistence - is
+  falsified on V620: the L1 does not hold the activation set across an in-block row sweep (the
+  weight stream evicts it), and staging it costs the occupancy that the wide-column regime needs.
+  (Unconfirmed static analysis, not a measurement: the L1-eviction reading of the staging-vs-plain
+  gap; what is measured is every number above.)
+
+Queue after this: candidate 2 (plan+bell consolidation, +1-3%), candidate 3 (expert-GEMM tile
+retune - PP campaign, TG lever #2, +5%), candidate 4 (grouped small-grid GEMV, +0.5-1.5%).
