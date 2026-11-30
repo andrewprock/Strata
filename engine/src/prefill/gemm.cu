@@ -1152,7 +1152,7 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                float beta, int64_t ldx, bool x_f16) {
+                float beta, int64_t ldx, bool x_f16, bool w_f16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
@@ -1170,6 +1170,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
+        if (w_f16) {   // f16-at-load: W holds FP16 bits (converted once at load) - no scratch, no conversion pass
+            f16_inplace(X, W, Y, T, N, K, ldy);
+            return;
+        }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {

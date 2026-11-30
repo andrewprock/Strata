@@ -39,8 +39,12 @@ public:
     /// STRATA_BF16_TC=1), Pascal widens both to fp32 (cublasSgemm); see gemm.cu.
     /// `x_f16`: X holds, instead of BF16, the FP16 values the Turing tensor-core path would convert it to
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
+    /// `w_f16`: W already holds FP16 bits (f16-at-load: the loader converted the hyper-connection tensors once) -
+    /// the FP16 prompt path reads them in place instead of converting BF16 rows into the scratch per call.  The
+    /// values entering the GEMM are the same: the loader's conversion is the same round-to-nearest-even rule the
+    /// per-call `bf16_to_f16_rows` uses, so the products are bit-identical; only the conversion pass is gone.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
-              float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+              float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false, bool w_f16 = false);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 

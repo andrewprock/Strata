@@ -22,6 +22,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1084,6 +1086,110 @@ int main(int argc, char** argv) {
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
+    }
+
+    // ---- f16 weights at load (the S32 arm C pair): the same gr_read, with w_down/w_up/w_inject holding
+    // fp16 bits of the SAME bf16 values, converted on the host the way the loader will.  The flag switches
+    // only the projection kernels, so the two runs differ by the dtype change alone; S32 measured rel-L1
+    // 7.5e-8 at the decode shape.  The rel gate below is ~15x that and still four orders below the 1e-4
+    // structural floor the traps above establish.
+    {
+        using strata::kernels::gr_set_f16_weights;
+        using strata::kernels::f16_from_f32;
+        // bf16 IS the high half of an f32: widening is a shift, not a conversion.
+        auto bf16_f32 = [](uint16_t b) {
+            uint32_t i = (uint32_t) b << 16;
+            float f;
+            std::memcpy(&f, &i, 4);
+            return f;
+        };
+        std::vector<uint16_t> f_down(q_down.size()), f_up(q_up.size()), f_inj(q_inject.size());
+        for (size_t i = 0; i < q_down.size(); ++i) f_down[i] = f16_from_f32(bf16_f32(q_down[i]));
+        for (size_t i = 0; i < q_up.size(); ++i) f_up[i] = f16_from_f32(bf16_f32(q_up[i]));
+        for (size_t i = 0; i < q_inject.size(); ++i) f_inj[i] = f16_from_f32(bf16_f32(q_inject[i]));
+
+        uint16_t *d_down16 = nullptr, *d_up16 = nullptr, *d_inj16 = nullptr;
+        check(cudaMalloc(&d_down16, f_down.size() * sizeof(uint16_t)), "m down16");
+        check(cudaMalloc(&d_up16, f_up.size() * sizeof(uint16_t)), "m up16");
+        check(cudaMalloc(&d_inj16, f_inj.size() * sizeof(uint16_t)), "m inj16");
+        check(cudaMemcpy(d_down16, f_down.data(), f_down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c down16");
+        check(cudaMemcpy(d_up16, f_up.data(), f_up.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c up16");
+        check(cudaMemcpy(d_inj16, f_inj.data(), f_inj.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c inj16");
+
+        std::vector<float> f16_mixed((size_t) n_embd), f16_inject((size_t) hc);
+        gr_set_f16_weights(true);
+        gr_read(d_R, d_norm, d_down16, d_up16, d_inj16, eps, sh, ws, d_mixed, d_inject, nullptr);
+        gr_set_f16_weights(false);
+        check(cudaMemcpy(f16_mixed.data(), d_mixed, f16_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              "c f16 mixed");
+        check(cudaMemcpy(f16_inject.data(), d_inject, f16_inject.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              "c f16 inject");
+
+        // the default path must come back untouched: same bytes as the run before the flag was touched
+        gr_read(d_R, d_norm, d_down, d_up, d_inj, eps, sh, ws, d_mixed, d_inject, nullptr);
+        std::vector<float> def_mixed((size_t) n_embd), def_inject((size_t) hc);
+        check(cudaMemcpy(def_mixed.data(), d_mixed, def_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              "c def mixed");
+        check(cudaMemcpy(def_inject.data(), d_inject, def_inject.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              "c def inject");
+        const bool restored =
+            std::memcmp(def_mixed.data(), got_mixed.data(), def_mixed.size() * sizeof(float)) == 0 &&
+            std::memcmp(def_inject.data(), got_inject.data(), def_inject.size() * sizeof(float)) == 0;
+        std::printf("  %-40s %s\n", "default path restored after f16 run", restored ? "byte-identical" : "FAIL");
+        if (!restored) ++bad;
+
+        // the loader's half: the device conversion must produce the same fp16 bits the host converter does
+        std::vector<uint16_t> dev_bits(f_down.size());
+        uint16_t* d_conv = nullptr;
+        check(cudaMalloc(&d_conv, q_down.size() * sizeof(uint16_t)), "m conv");
+        check(cudaMemcpy(d_conv, q_down.data(), q_down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c conv in");
+        strata::kernels::gr_hc_convert_f16_inplace(d_conv, q_down.size());
+        check(cudaMemcpy(dev_bits.data(), d_conv, dev_bits.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "c conv out");
+        const bool conv_ok = std::memcmp(dev_bits.data(), f_down.data(), dev_bits.size() * sizeof(uint16_t)) == 0;
+        std::printf("  %-40s %s\n", "device f16 conversion == host", conv_ok ? "byte-identical" : "*** NO ***");
+        cudaFree(d_conv);
+        if (!conv_ok) ++bad;
+
+        // the final mixer (null w_inject) under f16: mixed must not move, and nothing is written
+        float sentinel16 = -12345.0f;
+        check(cudaMemcpy(d_inject, &sentinel16, sizeof(float), cudaMemcpyHostToDevice), "c sentinel16");
+        gr_set_f16_weights(true);
+        gr_read(d_R, d_norm, d_down16, d_up16, nullptr, eps, sh, ws, d_mixed, d_inject, nullptr);
+        gr_set_f16_weights(false);
+        std::vector<float> f16_mixed_nm((size_t) n_embd);
+        float after16 = 0.0f;
+        check(cudaMemcpy(f16_mixed_nm.data(), d_mixed, f16_mixed_nm.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              "c f16 mixed nm");
+        check(cudaMemcpy(&after16, d_inject, sizeof(float), cudaMemcpyDeviceToHost), "c after16");
+        const bool nm_ok = std::memcmp(f16_mixed_nm.data(), f16_mixed.data(), f16_mixed_nm.size() * sizeof(float)) == 0 &&
+                           after16 == sentinel16;
+        std::printf("  %-40s %s\n", "f16 null w_inject writes nothing", nm_ok ? "yes" : "*** NO ***");
+        if (!nm_ok) ++bad;
+
+        // and the flag must be refused with a non-default activation contract
+        bool refused = false;
+        try {
+            gr_set_f16_weights(true);
+            strata::kernels::gr_set_fp32_activations(true);
+            gr_read(d_R, d_norm, d_down16, d_up16, d_inj16, eps, sh, ws, d_mixed, d_inject, nullptr);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        strata::kernels::gr_set_fp32_activations(false);
+        gr_set_f16_weights(false);
+        std::printf("  %-40s %s\n", "f16 refused under FP32 activations", refused ? "yes" : "*** NO ***");
+        if (!refused) ++bad;
+
+        const double rel_f16_def = rel_diff(got_mixed, f16_mixed);
+        const double rel_f16_ref = rel_diff(want_mixed, f16_mixed);
+        const double rel_f16_inj = rel_diff(want_inject, f16_inject);
+        const bool ok = rel_f16_def <= 1e-6 && rel_f16_ref <= 1e-4 && rel_f16_inj <= 1e-4;
+        std::printf("  %-40s %s (vs default %.3e, vs reference %.3e / %.3e)\n", "f16 weights vs default kernels",
+                    ok ? "pass" : "*** FAIL ***", rel_f16_def, rel_f16_ref, rel_f16_inj);
+        if (!ok) ++bad;
+        cudaFree(d_down16);
+        cudaFree(d_up16);
+        cudaFree(d_inj16);
     }
 
     bad += scalar_activation_contract();

@@ -6374,6 +6374,52 @@ int main(int argc, char** argv) {
 
     strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
     strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
+    // ---- f16-at-load (STRATA_GR_F16): convert the hyper-connection projections the decode gr path reads
+    // to fp16 bits IN PLACE, then let the f16 kernels read them.  The refusal matrix comes before any byte
+    // moves: the flag needs the default bf16 activation contract (gr_read refuses FP32 activations and native
+    // MMVF on its own, but saying no here is kinder than dying at the first token), and the prefill
+    // bf16_proj route still reads these bytes as bf16 - until it has an f16 form, the flag cannot be served.
+    {
+        const char* f16v = std::getenv("STRATA_GR_F16");
+        if (f16v != nullptr && std::atoi(f16v) != 0) {
+            if (o.gr_fp32_activations) {
+                std::fprintf(stderr, "strata generate: STRATA_GR_F16 needs the default bf16 activation contract "
+                                     "(drop --gr-fp32-activations)\n");
+                return 1;
+            }
+            if (o.gr_native_mmvf) {
+                std::fprintf(stderr, "strata generate: STRATA_GR_F16 needs the default bf16 activation contract "
+                                     "(drop --gr-native-mmvf)\n");
+                return 1;
+            }
+            if (!strata::core::gr_prefill_f16_ready()) {
+                std::fprintf(stderr, "strata generate: STRATA_GR_F16 is refused: the prefill f16-weight route "
+                                     "(bf16_proj) does not exist yet, and prefill still reads these bytes as bf16\n");
+                return 1;
+            }
+            // the direct-bit readers that have no f16 form: the prompt path's special HC kernels and the
+            // hc up-mix read the tensors as bf16 words.  The FP16 prompt path is required (its GEMM takes
+            // f16 weights in place); every opt-in here goes back to a bf16 read.
+            const char* pf16 = std::getenv("STRATA_HIP_PROMPT_F16");
+            if (pf16 != nullptr && pf16[0] != '1') {
+                std::fprintf(stderr, "strata generate: STRATA_GR_F16 needs STRATA_HIP_PROMPT_F16 (the FP16 prompt "
+                                     "path reads the converted tensors in place)\n");
+                return 1;
+            }
+            for (const char* flag : {"STRATA_PF_HCDOWN", "STRATA_HCD_EXACT", "STRATA_HC_UPMIX", "STRATA_HEAD_MIX_MULTI"}) {
+                const char* v = std::getenv(flag);
+                if (v != nullptr && v[0] == '1') {
+                    std::fprintf(stderr, "strata generate: STRATA_GR_F16 is refused with %s=1: that path reads "
+                                         "the hyper-connection tensors as bf16 words and has no f16 form\n", flag);
+                    return 1;
+                }
+            }
+            if (!wt.hc_convert_f16(err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
+    }
     // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
     // and dump measurements need the unfused layout of R, so they keep the old kernels.
     strata::core::layer_set_fast_attn(!o.no_fast_attn);

@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cinttypes>
@@ -611,6 +612,54 @@ void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
             for (const char* m : {"down", "up"})
                 out.insert("blk." + std::to_string(l) + "." + h + m + ".weight");
 }
+
+/// STRATA_GR_F16: converts the hyper-connection tensors the decode gr path reads (per layer
+/// `hc_{attn,ffn}_{down,up,inject}`, plus the final mixer's `output_hc_{down,up}`) from bf16 bits to fp16
+/// bits IN PLACE, then turns the f16 kernels on.  In place because a second f16 copy is memory this card
+/// does not have to give.  Every reader of these tensors must be on the f16 contract first: `gr_read`
+/// already refuses FP32 activations and native MMVF, and the prefill `bf16_proj` route is the last one -
+/// until it exists, `strata generate` refuses the flag before calling this.
+bool WeightTable::hc_convert_f16(std::string& err) {
+    std::vector<WeightRef*> todo;
+    for (auto& [name, w] : table_) {
+        const bool gr_hc = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_attn_up.") != std::string::npos ||
+                           name.find(".hc_attn_inject.") != std::string::npos || name.find(".hc_ffn_down.") != std::string::npos ||
+                           name.find(".hc_ffn_up.") != std::string::npos || name.find(".hc_ffn_inject.") != std::string::npos ||
+                           name == "output_hc_down.weight" || name == "output_hc_up.weight";
+        if (!gr_hc) continue;
+        if (!w.resident || w.data == nullptr) {
+            err = "STRATA_GR_F16: " + name + " is not resident (f16 weights must live on the device)";
+            return false;
+        }
+        if (w.hc_q8 != nullptr || w.q8_scale != nullptr) {
+            err = "STRATA_GR_F16: " + name + " is in the hc_q8 form (the f16 kernels read only bf16 bits)";
+            return false;
+        }
+        if (w.kind != WeightKind::Bf16InF32) {
+            err = "STRATA_GR_F16: " + name + " is not in the bf16 engine form";
+            return false;
+        }
+        todo.push_back(&w);
+    }
+    if (todo.empty()) {
+        err = "STRATA_GR_F16: no hyper-connection projection tensors found";
+        return false;
+    }
+    uint64_t elems = 0;
+    for (const WeightRef* w : todo) elems += w->elements;
+    for (WeightRef* w : todo) strata::kernels::gr_hc_convert_f16_inplace((uint16_t*) w->data, w->elements);
+    strata::kernels::gr_set_f16_weights(true);
+    std::fprintf(stderr, "strata weights: STRATA_GR_F16 converted %zu hyper-connection tensors (%.1f MiB) to fp16 in place\n",
+                 todo.size(), (double) elems * 2.0 / 1048576.0);
+    return true;
+}
+bool gr_prefill_f16_ready() {
+    // The prefill side of f16-at-load: the `bf16_proj` GEMM family that reads the same hyper-connection
+    // Milestone 3 landed: the prefill hc call sites pass `w_f16` and Gemm::bf16's FP16 prompt path reads the
+    // converted tensors in place (no per-call bf16_to_f16_rows scratch pass; bit-identical products).
+    return true;
+}
+
 
 bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;

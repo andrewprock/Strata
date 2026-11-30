@@ -155,6 +155,12 @@ public:
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
+    /// STRATA_GR_F16: converts the hyper-connection tensors the decode gr path reads (per layer
+    /// `hc_{attn,ffn}_{down,up,inject}`, plus the final mixer's `output_hc_{down,up}`) to fp16 bits in place
+    /// and turns the f16 kernels on.  Refuses anything the f16 contract cannot serve: a non-resident tensor,
+    /// the hc_q8 form, or a non-bf16 engine form.  The caller must have refused FP32 activations, native
+    /// MMVF and the fused gr read first, and the prefill f16-weight route is a prerequisite.
+    bool hc_convert_f16(std::string& err);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
@@ -164,5 +170,9 @@ private:
     LoadReport report_;
     std::string pack_dir_;
 };
+
+/// Milestone gate for STRATA_GR_F16: whether the prefill side (the `bf16_proj` GEMM family) has its
+/// f16-weight form.  False until that change lands; `strata generate` refuses the flag while it is false.
+bool gr_prefill_f16_ready();
 
 }  // namespace strata::core

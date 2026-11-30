@@ -40,6 +40,31 @@ void gr_set_native_mmvf(bool enabled);
 /// Whether gr_write currently uses the native write (native_gr_post).
 bool gr_native_mmvf_enabled();
 
+/// f16 weights at load: `w_down`/`w_up`/`w_inject` hold FP16 BITS in the same manifest layout, converted
+/// ONCE AT LOAD from the pack's bf16 (`bf16 -> f32 -> f16`, round-to-nearest-even - exact for every value
+/// inside f16's exponent range; on the real tensors S32 measured 0.0000% overflow to inf and 0.0004%
+/// below the f16 subnormal floor, and rel-L1 7.5e-8 for the f16 kernels against the bf16 ones).  The
+/// projection kernels pair the weight reads as `__half2` and accumulate through `v_dot2_f32_f16` (f32
+/// accumulate), which is full rate on RDNA2 where the bf16 path is emulated per element.
+///
+/// **DEFAULTS OFF, AND NOTHING IN THE ENGINE SETS IT YET.**  The setter exists so the loader can turn it
+/// on AFTER it has actually converted the buffers; `gr_parity` converts its own fixtures and exercises the
+/// kernels.  Setting it without converting the weights reads bf16 bits as f16 - plausible garbage - which
+/// is why no environment variable feeds it directly.
+///
+/// Requires the DEFAULT bf16 activation contract (the f16 pair is measured only there), even hc*n_embd and
+/// hc_lr (the weights are read as half2 pairs), and it is refused under native MMVF.  Configure before
+/// session capture; a captured graph retains the kernel variants chosen at capture.
+void gr_set_f16_weights(bool enabled);
+/// Whether gr_read currently expects f16 weight bits.
+bool gr_f16_weights_enabled();
+
+/// The load-side half of f16-at-load: converts `n` bf16 pairs in place to fp16 bits (round-to-nearest-even,
+/// the same rule `f16_from_f32` uses on the host), so the f16 kernels above can read the buffer the loader
+/// already owns.  NOT idempotent: a second pass would read the fp16 bits as bf16 and corrupt the tensor -
+/// the loader runs it exactly once per tensor, under a flag it owns.
+void gr_hc_convert_f16_inplace(uint16_t* p, size_t n);
+
 /// Geometry of the hyper-connection.  The real model: n_embd = 2560, hc = 4, hc_lr = 320.
 struct GrShapes {
     int64_t n_embd = 0;   ///< width of one residual stream

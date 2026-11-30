@@ -28,7 +28,9 @@
 #include "strata/kernels/native_gr_postops.hpp"
 
 #include <cuda_runtime.h>
-
+#include <cuda_fp16.h>
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,7 @@ constexpr int WARPS = THREADS / 32;
 bool fp32_activations = false;
 bool native_mmvf = false;
 
+bool f16_weights = false;
 /// The bf16 conversions live in `strata/kernels/bf16_bits.hpp`, and this file used to carry its own copies.
 /// Two files with a private copy of a conversion whose failure mode is silent wrong bits is one too many -
 /// and the reason the shared header exists is that `bf16` and `fp16` are NOT two spellings of one idea, so a
@@ -328,6 +331,158 @@ __global__ void gr_inject_kernel(const Activation* __restrict__ xq, const uint16
     if (lane == 0) inject[c] = acc;
 }
 
+/// ---- THE f16-AT-LOAD PAIR (S32 arm C) ----------------------------------------------
+///
+/// The same four projection kernels as above, for weights that the loader has already converted from bf16
+/// to fp16 bits in place at load (`gr_set_f16_weights`).  The ACTIVATIONS are unchanged - still the default
+/// bf16 contract's `uint16_t` bits - and are converted to f16 IN-KERNEL exactly the way arm C did:
+/// `bf16 -> f32` is exact, and `f32 -> f16` by round-to-nearest-even is exact for every value f16 can hold,
+/// so the product's precision is unchanged for in-range values.  The WEIGHTS are read as `__half2` pairs
+/// and the products accumulate through `v_dot2_f32_f16` (f32 accumulate), which is full rate on RDNA2
+/// where the per-element bf16 path above is emulated; that is what S32 measured at 2.10x on the
+/// `gr_down` shape, with rel-L1 7.5e-8 against this file's bf16 loop over real-value distributions.
+///
+/// The reduction tail (warp sum, shared partials, the block's second stage) is copied VERBATIM from the
+/// kernels above; only the multiply-accumulate and the loop's stride change, because the f16 loop walks
+/// PAIRS (`i2`) where the bf16 loop walks elements (`i`).  That pairing is why `gr_read` refuses odd
+/// hc*n_embd / hc_lr under this flag.
+///
+/// The weights arrive as `uint16_t` because that is what the load path owns (the bits are f16, the layout
+/// is the manifest's); the reinterprets below are safe because every row length is even, which makes each
+/// row start 4-byte aligned relative to a buffer that is itself aligned.
+__device__ __forceinline__ float gr_f16_dot2(__half2 a, __half2 b, float c) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__clang__)
+    return amd_mixed_dot(a, b, c, false);   // v_dot2_f32_f16: f32 accumulate, full rate on RDNA2
+#else
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    return fmaf(fa.y, fb.y, fmaf(fa.x, fb.x, c));
+#endif
+}
+
+__global__ void gr_down_f16_kernel(const uint16_t* __restrict__ xq, const uint16_t* __restrict__ w_down,
+                                   int hc_dim, int hc_lr, int hc, uint16_t* __restrict__ lq,
+                                   const uint16_t* __restrict__ w_inject, float* __restrict__ inject,
+                                   bool do_inject) {
+    const int k = blockIdx.x;
+    if (do_inject && k == hc_lr) {
+        // Track F's inject block, f16 pair: the same warp-per-stream shape as above, now over half2 pairs.
+        const int c = threadIdx.x >> 5;
+        if (c >= hc) return;
+        const int lane = threadIdx.x & 31;
+        const __half2* row2 = (const __half2*) (w_inject + (size_t) c * hc_dim);
+        const int hc2 = hc_dim / 2;
+        float acc = 0.0f;
+        for (int i2 = lane; i2 < hc2; i2 += 32) {
+            const __half2 hx = __floats2half2_rn(f32_from_bf16(xq[2 * i2]), f32_from_bf16(xq[2 * i2 + 1]));
+            acc = gr_f16_dot2(row2[i2], hx, acc);
+        }
+        acc = warp_sumf(acc);
+        if (lane == 0) inject[c] = acc;
+        return;
+    }
+    if (k >= hc_lr) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nw = (int) (blockDim.x >> 5);
+    const __half2* row2 = (const __half2*) (w_down + (size_t) k * hc_dim);
+    const int hc2 = hc_dim / 2;
+    float acc = 0.0f;
+    for (int i2 = warp * 32 + lane; i2 < hc2; i2 += nw * 32) {
+        const __half2 hx = __floats2half2_rn(f32_from_bf16(xq[2 * i2]), f32_from_bf16(xq[2 * i2 + 1]));
+        acc = gr_f16_dot2(row2[i2], hx, acc);
+    }
+    acc = warp_sumf(acc);
+    __shared__ float part[WARPS];
+    if (lane == 0) part[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < nw) ? part[lane] : 0.0f;
+        t = warp_sumf(t);
+        if (lane == 0) store_activation(lq, k, silu_f(t / (float) hc));
+    }
+}
+
+__global__ void gr_gate_f16_kernel(const uint16_t* __restrict__ lq, const uint16_t* __restrict__ w_up,
+                                   const float* __restrict__ xn, int hc_dim, int hc_lr, float* __restrict__ gated) {
+    const int i = blockIdx.x * WARPS + (threadIdx.x >> 5);
+    if (i >= hc_dim) return;
+    const int lane = threadIdx.x & 31;
+    const __half2* row2 = (const __half2*) (w_up + (size_t) i * hc_lr);
+    const int lr2 = hc_lr / 2;
+    float acc = 0.0f;
+    for (int k2 = lane; k2 < lr2; k2 += 32) {
+        const __half2 hx = __floats2half2_rn(f32_from_bf16(lq[2 * k2]), f32_from_bf16(lq[2 * k2 + 1]));
+        acc = gr_f16_dot2(row2[k2], hx, acc);
+    }
+    acc = warp_sumf(acc);
+    if (lane == 0) gated[i] = xn[i] * sigmoid_f(acc);
+}
+
+__global__ void gr_gate_mean_f16_kernel(const uint16_t* __restrict__ lq, const uint16_t* __restrict__ w_up,
+                                        const float* __restrict__ xn, int hc_lr, int n_embd, int hc,
+                                        float* __restrict__ mixed) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int d = blockIdx.x * WARPS + warp;
+    __shared__ float g[4][WARPS];
+    if (d < n_embd) {
+        const int lr2 = hc_lr / 2;
+        for (int c = 0; c < hc; ++c) {
+            const int i = c * n_embd + d;
+            const __half2* row2 = (const __half2*) (w_up + (size_t) i * hc_lr);
+            float acc = 0.0f;
+            for (int k2 = lane; k2 < lr2; k2 += 32) {
+                const __half2 hx = __floats2half2_rn(f32_from_bf16(lq[2 * k2]), f32_from_bf16(lq[2 * k2 + 1]));
+                acc = gr_f16_dot2(row2[k2], hx, acc);
+            }
+            acc = warp_sumf(acc);
+            if (lane == 0) g[c][warp] = xn[i] * sigmoid_f(acc);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < WARPS) {
+        const int dd = blockIdx.x * WARPS + threadIdx.x;
+        if (dd < n_embd) {
+            float m = 0.0f;
+            for (int c = 0; c < hc; ++c) m += g[c][threadIdx.x];
+            mixed[dd] = m / (float) hc;
+        }
+    }
+}
+
+/// The standalone inject kernel's f16 pair.  `gr_read` computes the injection in `gr_down_f16_kernel`'s
+/// last block (Track F), so this is launched only by callers that use `gr_inject_kernel` directly; it
+/// exists so that no weight-reading kernel in this file is left reading bf16 bits once the flag is set.
+__global__ void gr_inject_f16_kernel(const uint16_t* __restrict__ xq, const uint16_t* __restrict__ w_inject,
+                                     int hc_dim, int hc, float* __restrict__ inject) {
+    const int c = threadIdx.x >> 5;
+    if (c >= hc) return;
+    const int lane = threadIdx.x & 31;
+    const __half2* row2 = (const __half2*) (w_inject + (size_t) c * hc_dim);
+    const int hc2 = hc_dim / 2;
+    float acc = 0.0f;
+    for (int i2 = lane; i2 < hc2; i2 += 32) {
+        const __half2 hx = __floats2half2_rn(f32_from_bf16(xq[2 * i2]), f32_from_bf16(xq[2 * i2 + 1]));
+        acc = gr_f16_dot2(row2[i2], hx, acc);
+    }
+    acc = warp_sumf(acc);
+    if (lane == 0) inject[c] = acc;
+}
+
+/// ---- THE LOAD-SIDE CONVERSION (f16-at-load) -------------------------------------------
+///
+/// One elementwise pass: every bf16 pair in the tensor becomes the fp16 bits of the SAME value, by the same
+/// rule the host converter uses (bf16 -> f32 is exact, f32 -> fp16 is round-to-nearest-even).  The loader
+/// calls this on the resident hc projection tensors before the first decode and sets `gr_set_f16_weights`
+/// in the same breath; nothing may read the buffer as bf16 afterwards.  NOT idempotent - a second pass
+/// would read the fp16 bits as bf16 and silently corrupt the tensor.
+__global__ void gr_f16_convert_kernel(uint16_t* __restrict__ p, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    p[i] = f16_from_f32(f32_from_bf16(p[i]));
+}
+
+
 __global__ void gr_write_kernel(const float* __restrict__ R, const float* __restrict__ block_out,
                                 const float* __restrict__ inject, int n_embd, int hc, float* __restrict__ out) {
     // w = 2*sigmoid(inject/hc), computed once per stream in shared rather than per element.
@@ -345,11 +500,24 @@ __global__ void gr_write_kernel(const float* __restrict__ R, const float* __rest
 }
 
 }  // namespace
+void gr_hc_convert_f16_inplace(uint16_t* p, size_t n) {
+    if (n == 0) return;
+    const int block = 256;
+    const long long blocks = (long long) ((n + block - 1) / block);
+    gr_f16_convert_kernel<<<(int) blocks, block>>>(p, n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        std::fprintf(stderr, "gr: the f16-at-load conversion failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        std::exit(1);
+    }
+}
 
 void gr_set_fp32_activations(bool enabled) { fp32_activations = enabled; }
 void gr_set_native_mmvf(bool enabled) { native_mmvf = enabled; }
 bool gr_native_mmvf_enabled() { return native_mmvf; }
 
+void gr_set_f16_weights(bool enabled) { f16_weights = enabled; }
+bool gr_f16_weights_enabled() { return f16_weights; }
 size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
     const size_t hc_dim = (size_t) s.hc * (size_t) s.n_embd;
     // ONE table, indexed by the same `k` that assigns the pointers below.  The first version of this function
@@ -410,6 +578,14 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     // One setting selects every projection in this call. Captured graphs retain these kernel variants.
     const bool use_native = native_mmvf;
     const bool use_fp32 = fp32_activations || use_native;
+    // The f16-at-load pair is measured only against the default bf16 activation contract, and it reads the
+    // weights as half2 pairs - so anything else is refused loudly rather than producing plausible numbers.
+    if (f16_weights && use_fp32)
+        throw std::invalid_argument(
+            "gr_read: f16 weights require the default bf16 activation contract (no FP32 activations, no native MMVF)");
+    if (f16_weights && (((hc_dim & 1) != 0) || ((hc_lr & 1) != 0)))
+        throw std::invalid_argument("gr_read: f16 weights require even hc*n_embd and hc_lr (half2 pairing)");
+    const bool use_f16 = f16_weights;
     const bool fused_gm = hc <= 4;   // gr_gate_mean_kernel's shared array holds hc <= 4 streams
     if (use_native) {
         if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
@@ -431,6 +607,16 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         else
             gr_gate_kernel<float><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
                 ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
+    } else if (use_f16) {
+        gr_norm_kernel<false><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
+        gr_down_f16_kernel<<<hc_lr + (w_inject != nullptr ? 1 : 0), THREADS, 0, st>>>(
+            ws.xq, w_down, hc_dim, hc_lr, hc, ws.lq, w_inject, inject, w_inject != nullptr);
+        if (fused_gm)
+            gr_gate_mean_f16_kernel<<<(n_embd + WARPS - 1) / WARPS, THREADS, 0, st>>>(
+                ws.lq, w_up, ws.xn, hc_lr, n_embd, hc, mixed);
+        else
+            gr_gate_f16_kernel<<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
+                ws.lq, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     } else {
         gr_norm_kernel<false><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
         gr_down_kernel<uint16_t><<<hc_lr + (w_inject != nullptr ? 1 : 0), THREADS, 0, st>>>(
@@ -476,6 +662,9 @@ void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, 
                    float* xn_multi, float* lo_multi, float* gated_multi, float* mixed, float* inject,
                    int n_tok, void* stream) {
     if (n_tok <= 0 || s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
+    if (f16_weights && (native_mmvf || fp32_activations))
+        throw std::invalid_argument(
+            "gr_read_multi: f16 weights require the default bf16 activation contract (no FP32 activations, no native MMVF)");
     if (!no_multi_gr() && native_mmvf && n_tok > 1 && xn_multi != nullptr && lo_multi != nullptr && gated_multi != nullptr) {
         const int n_embd = (int) s.n_embd, hc = (int) s.hc, hc_lr = (int) s.hc_lr;
         const int hc_dim = (int) (s.hc * s.n_embd);
