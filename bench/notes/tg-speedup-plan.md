@@ -1115,3 +1115,29 @@ side by side - 8/8 (round,req,prompt) rows identical completion_tokens and text 
 no regression; the B arm's numbers are the new daily-config baseline after the WARP_DPP withdrawal:
 PP 1054.2 / 1046.3 / 1047.2 / 1029.5 tok/s, TG 98.6 / 100.4 / 101.8 / 97.5 tok/s (med-of-4,
 16k/32k/64k/128k) - the reference for the next candidate's sweep.
+
+REBASE THREE-ARM TIER (11-30, ~16:26-17:19): rebase of the 44-commit local branch onto
+origin/main (589 upstream commits, engine 0.1.66 -> 0.1.70), then run_3arm_cycle.sh
+(soak + 3 counted sweeps per arm, one boot per arm, tiers 16k/32k/64k/128k, daily env,
+parking off). Arm A = old base + patches (binary preserved at
+~/engines/backup/strata-2026-11-30-armA-oldbase+patches, 0.1.66), arm B = new main
+(0.1.70, 0 GR_F16 strings), arm C = new base + patches (build-hip, 0.1.70).
+PP med-of-3 (A/B/C): 16k 1015.6/1026.8/1025.6, 32k 1015.3/1026.5/1028.2,
+64k 1022.2/1036.0/1037.1, 128k 1011.6/1027.4/1029.0. TG: 16k 101.3/100.9/102.4,
+32k 103.8/98.8/100.2, 64k 100.9/96.6/99.5, 128k 95.8/96.8/97.1.
+Reads: PP - the upstream rebase brings ~+1.0-1.7% (B=C>A at every tier); the patches
+stay PP-neutral on the new base (A->C -0.11%..+0.16%). TG - all inside the wash band;
+no per-arm claim beyond "no regression". Design caveat: single boot per arm in fixed
+order b,a,c - weak for TG, adequate for the PP effect.
+TOKEN GATE A vs C: 4/8 rows DIVERGE deterministically (chat2 208->205 tokens, long
+148->139, text diverges mid-reply; chat0/chat1 identical) - EXPECTED: the gate compares
+engine 0.1.66 vs 0.1.70, and upstream engine releases change tokens. Earlier same-version
+gates (pre3) passed 8/8. Not a regression signal; 0.1.70's quality to be judged in use.
+Process notes: (1) rebase was clean, 44/44 commits, no conflicts; (2) the first "arm B"
+build was garbage twice - once gfx1100 (upstream CMake default; -DCMAKE_HIP_ARCHITECTURES
+=gfx1030 must be passed explicitly), once byte-identical to arm C (cmake -S engine
+resolved the main tree, not the worktree; ALWAYS give cmake an absolute source path and
+md5sum the binaries before an A/B run); (3) the rebased terminal/ needs the release
+checkout's venv (import regex at server start) - ab_engine must run under
+/home/drewster/git/Strata/.venv/bin/python. Daily server restored on C (build-hip, 0.1.70
++ patches) with GR_F16 and WARP_DPP out of the env.
