@@ -1102,3 +1102,16 @@ refusal matrix keeps native mode safe. Daily config runs without STRATA_GR_F16 (
 Side finding feeding the next candidate: the up projection (320->10240, 160-thread blocks of
 one-pair work, 10240 blocks) runs at 267 GB/s - latency-bound; the grouped small-grid GEMV idea
 targets exactly this shape class, and router fusion sits next to it in the queue.
+
+PRE3 VALIDATION TIER (11-30, ~09:20-09:58): the last 3 commits (f16 code 0ce360bd5, docs
+95eaeccbd, S34 f54e68f88) are serving-neutral, as designed. strata_tier_ab.sh 4 counterbalanced
+boots, arm A = binary at b1edf6674 (pre-f16-code, built in a worktree, 0 GR_F16 strings), arm B =
+HEAD binary; both arms daily env (no WARP_DPP, no GR_F16), parking off, logs
+~/engines/logs/2026-11-30-ft-pre3-<boot>-<A|B>.log. PP med-of-4 ref->HEAD: 16k +0.00%, 32k -0.01%,
+64k +0.07%, 128k -0.36%. TG: 16k -1.50%, 32k -2.10%, 64k +0.15%, 128k +0.83% - all inside
+tonight's wide decode spread (32k passes 94.8-106.7 tok/s; the DPP-era wash band is +/-3-4%), and
+nothing in the diff executes when the flag is off. Token gate: ab_engine 2 rounds, the two binaries
+side by side - 8/8 (round,req,prompt) rows identical completion_tokens and text prefixes. Verdict:
+no regression; the B arm's numbers are the new daily-config baseline after the WARP_DPP withdrawal:
+PP 1054.2 / 1046.3 / 1047.2 / 1029.5 tok/s, TG 98.6 / 100.4 / 101.8 / 97.5 tok/s (med-of-4,
+16k/32k/64k/128k) - the reference for the next candidate's sweep.
