@@ -985,3 +985,94 @@ parity + ab_engine + tier sweep) - the gate question is answered, this is the ne
 Tier-run harness now versioned: bench/scripts/strata_tier_ab.sh (env-parameterized, counterbalanced
 boots, EXE= and KEY=VAL arm specs, VRAM-drain guard, per-run logs <outprefix>-<boot>-<A|B>.log).
 The DPP run above was executed with its /tmp prototype; future adoptions (f16 next) use this one.
+
+**11-29, f16-at-load milestone 1 (gr.cu pair) - DONE, gr_parity green.** Scope check first, and it changed
+the shape of the project: a flag-gated f16 COPY at load costs +1,236 MiB (hc tensors 1,223.8 + output_hc
+12.5 MiB of arena bytes, from the pack index) and the daily config measured 29.8/30 GiB used with ~220 MiB
+free - but VRAM is soft here (the model already streams experts; a copy would just evict more experts),
+and in-place costs nothing. In-place chosen, which drags prefill in: the hc arena bytes are read by
+prefill's gemm family too (prefill.cpp bf16_proj down/up/inject at 5132/5159/5161 on gfx1030 - the fused/
+hcd variants need STRATA_PF_PAD, which is off on this card), plus verify's head/final mixer, fused_gr
+(STRATA_GR_FAST, off), native_mmvf and the FP32-activation experiment. Converting in place WITHOUT prefill
+would silently feed prefill garbage bits. So the full project is: (1) gr.cu f16 kernels [DONE this
+session], (2) load-side in-place conversion + refusal wiring, (3) prefill gemm f16-weight route (the piece
+the plan's "~+2% PP" actually lives in - gr.cu never runs in prefill), (4) ab_engine + strata_tier_ab.sh
+sweep.
+
+What landed: gr.cu gains the arm-C f16 pair (gr_down_f16_kernel with Track F's inject block,
+gr_gate_f16_kernel, gr_gate_mean_f16_kernel, gr_inject_f16_kernel; gr_f16_dot2 = amd_mixed_dot /
+v_dot2_f32_f16 under HIP, fma fallback elsewhere; reduction tails copied verbatim from the bf16 kernels,
+loops walk pairs), a gr_set_f16_weights/gr_f16_weights_enabled setter pair, and loud refusals:
+f16 requires the DEFAULT bf16 activation contract (thrown under FP32 activations or native MMVF, in both
+gr_read and gr_read_multi) and even hc*n_embd/hc_lr (half2 pairing). NO env var feeds the flag yet - the
+setter is meant to be called by the loader AFTER converting buffers; setting it without conversion would
+read bf16 bits as f16, which is why milestone 2 must own the env wiring together with the conversion.
+gr_parity.cpp gains an f16 block: host bf16->f16 conversion of its own fixtures (f16_bits.hpp), f16 run vs
+default run vs reference, byte-identical default-path restore check, null-inject sentinel under f16, and
+the FP32-activation refusal. Results at 2560/4/320: vs default rel-L1 5.392e-09, vs reference mixed
+2.993e-08 / inject 5.690e-08 - better than S32's 7.5e-8 estimate; all pre-existing gr_parity tests still
+green (0 failures).
+
+M2 DONE (11-30): loader conversion + env wiring + refusal matrix, still gated. gr.cu adds
+gr_f16_convert_kernel + public gr_hc_convert_f16_inplace (elementwise bf16->f32->f16 RNE, NOT idempotent;
+fprintf+exit on launch failure). weights.cpp adds WeightTable::hc_convert_f16(err): walks the gr-read set
+(per layer hc_{attn,ffn}_{down,up,inject}; the final mixer's output_hc_{down,up} - no inject there), refuses
+non-resident / hc_q8 / non-bf16 forms, converts in place, sets gr_set_f16_weights(true), prints the tensor
+count and MiB. weights.hpp adds bool gr_prefill_f16_ready() - the milestone-3 gate, hardwired false until
+the bf16_proj f16-weight route lands. generate.cpp (right after the gr setter block, ~6077) reads env
+STRATA_GR_F16 and runs the refusal matrix BEFORE converting: --gr-fp32-activations -> refuse, --gr-native-
+mmvf -> refuse (this also covers the fused gr read, which rides native), prefill route not ready -> refuse
+with the reason, then convert. gr_parity gains "device f16 conversion == host: byte-identical". strata and
+gr_parity build clean; all gr_parity tests green. NOT live-testable yet: the refusal path runs after model
+load (server holds the VRAM), and gr_prefill_f16_ready()=false means the flag is still inert by design -
+enabling STRATA_GR_F16=1 today dies loudly with the prefill reason, exactly as intended.
+
+M3 DONE (11-30): the prefill f16-weight route - the PP side is bit-identical by construction. Finding that
+changes the shape of the milestone: on this card the FP16 prompt path (STRATA_HIP_PROMPT_F16, default on for
+gfx1030 via prompt_f16_resolve) ALREADY converts every hc weight bf16->f16 RNE into a scratch (bf16_to_f16_rows
+in Gemm::bf16's f16_io_ branch, gemm.cu ~1177) before the rocBLAS f16 GEMM, on every prefill call. So
+f16-at-load does not change any byte entering the prefill GEMMs - it only moves the conversion from per-call
+scratch to one time at load, and drops the conversion pass (a full read+write of all 1.24 GiB of hc weights per
+layer's hc projections). Changes: Gemm::bf16 gains bool w_f16 (gemm.hpp/gemm.cu; f16_io_ branch: when w_f16,
+call f16_inplace(X, W, ...) on the tensor directly - the same call Gemm::f16 already makes); bf16_proj gains
+w_f16 and passes it through; the four plain hc call sites (prefill.cpp 5132 down / 5159 up / 5176 inject; the
+second hc half-loop 9328/9329/9330) pass strata::kernels::gr_f16_weights_enabled(). The 9328-cluster's hc_q8
+view variant stays untouched (hc_q8 refused at the loader). gr_prefill_f16_ready() flips to true. Refusal
+matrix additions (generate.cpp): STRATA_HIP_PROMPT_F16 set but not "1" -> refuse (the rdna2_sgemm path reads
+bf16 words), STRATA_PF_HCDOWN / STRATA_HCD_EXACT / STRATA_HC_UPMIX / STRATA_HEAD_MIX_MULTI =1 -> refuse
+(direct-bit readers with no f16 form; all opt-ins, default off on this card - HCD_EXACT is a gfx1151 default,
+not gfx1030). STRATA_WMMA_GEMM needs no refusal: the RDNA3-only WMMA path declines the shape on gfx1030 and
+falls through. gr_parity unchanged and all green; strata + gr_parity build clean. Numerics: decode f16 kernels
+(M1 rel-L1 5.4e-9), prefill bit-identical products, verify rides the same gr_read kernels.
+
+M4 GATE 1 RETRACTED (11-30, ~02:30): the ~01:00 token gate was measured against a binary that did not
+contain the f16 work at all. Cause: during the WARP_DPP capture investigation the f16 tree (M1+M2+M3,
+445 lines) was git-stashed to test the pre-M1 binary and NOT popped; build-hip/strata was rebuilt from
+that stashed tree. Arm B's STRATA_GR_F16=1 was therefore a dead flag: both arms ran the identical
+f16-free binary, the 12/12 token identity was trivial, and the decode medians (chat0 -0.9%..long +0.5%)
+were noise between same binaries. The logs (~/engines/logs/2026-11-30-ab-f16.jsonl) stay on disk as an
+A/A calibration record, not a gate. Fresh state after recovery: stash popped, tree restored (no
+conflicts), gates re-run against the real f16 binary below.
+URGENT SIDE FINDING (11-30 ~01:30), separate from f16: STRATA_WARP_DPP=1 (adopted 11-29) breaks the
+verify-window graph capture TONIGHT - every boot with the flag fails at the first chat request with
+"window warm-up: a window failed: verify layer 0: native MMVQ launch: operation failed due to a
+previous error during capture" then "kv_stream: reset" and the request 503s; 4/4 boots reproduce
+(two ab_engine A arms, one stash-binary boot, one retry; config env or process env both trigger).
+WITHOUT the flag the same binary/config boots and serves cleanly (all 7 window widths capture, chat
+OK). Attribution done properly: git-stash rebuilt the pre-M1 binary and it fails identically WITH
+WARP_DPP and passes WITHOUT it - the f16 diff is exonerated; the trigger is WARP_DPP itself.
+Yesterday's evidence: the ab_engine arm-B boots (WARP_DPP + chat) passed the token gate ~21:00, and
+the full-tier boots never exercise the capture path at all (no window lines in the ft-dpp logs), so
+the adoption's server-level capture coverage was thinner than it looked. No system change found
+(6-day uptime, no driver/kernel update since 11-25, no amdgpu faults in the journal tonight).
+Until this is understood, the daily config should NOT run STRATA_WARP_DPP=1 (drop it), and the
+f16 tier sweep below runs both arms WARP_DPP-free so the candidate is measured clean.
+
+M4 GATE 2 RETRACTED (11-30, ~02:30): the ~01:10-01:47 full-tier sweep (strata_tier_ab.sh, 4 boots,
+/tmp/f16-ab2.json, logs ~/engines/logs/2026-11-30-ft-f16-<boot>-<A|B>.log) suffers the same defect as
+gate 1 - arm B ran the pre-M1 binary with a dead STRATA_GR_F16 flag. The measured deltas (TG 16k +1.9%,
+mean +0.46%; PP flat) are an A/A noise sample between identical binaries, NOT an f16 effect; the
+"plan's +2% PP is not supported" claim drawn from it is withdrawn with it. Any future f16 claims need
+a fresh sweep against a binary whose nm/strings show the f16 kernels. Lesson recorded: after ANY
+git-stash used for attribution, verify the working tree and rebuild BEFORE the next measurement
+(check: grep STRATA_GR_F16 in the tree + strings on the binary).
