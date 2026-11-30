@@ -857,6 +857,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(gr_dtype_microbench EXCLUDE_FROM_ALL src/kernels/gr_dtype_microbench.cpp)
     target_include_directories(gr_dtype_microbench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(gr_dtype_microbench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # S34 (screen): the native MMVF GEMV's shapes in both weight dtypes - the kernel the daily
+    # (--native) decode path actually runs, against the f16 half2 + v_dot2 form of itself
+    add_executable(mmvf_dtype_microbench EXCLUDE_FROM_ALL src/kernels/mmvf_dtype_microbench.cpp)
+    target_include_directories(mmvf_dtype_microbench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mmvf_dtype_microbench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     # EXPDEC (docs/EXPERTDEC.md): the grouped experts' default kernels against STRATA_EXPDEC=1 at T = 1..4, bit for bit
     # and in microseconds, on synthetic blobs read cold from DRAM
     add_executable(expdec_bench EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)

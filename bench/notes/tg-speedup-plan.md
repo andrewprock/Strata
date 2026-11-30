@@ -1076,3 +1076,29 @@ mean +0.46%; PP flat) are an A/A noise sample between identical binaries, NOT an
 a fresh sweep against a binary whose nm/strings show the f16 kernels. Lesson recorded: after ANY
 git-stash used for attribution, verify the working tree and rebuild BEFORE the next measurement
 (check: grep STRATA_GR_F16 in the tree + strings on the binary).
+
+S34 MMVF DTYPE SCREEN (11-30, ~07:45): the f16 lever does NOT transfer to the kernel the daily path
+actually runs - f16-at-load is PARKED. The discovery chain: the daily config is --native mode, which
+hard-sets gr_native_mmvf (generate.cpp:5133), so the hc projections inside gr_read run
+bf16_gemv_fp32_mmvf (native_bf16.cu), not the plain gr kernels S32 measured; enabling STRATA_GR_F16
+there refuses loudly (the M2 refusal matrix working as designed - bf16_gemv_fp32_mmvf reads the
+tensors as bf16 words, f16 bits would be garbage). The S34 screen (build/mmvf_dtype_microbench,
+engine/src/kernels/cuda/mmvf_dtype_microbench.cu, copies of the production kernel structure, real
+gr_read shapes, weight sets cycled cold past the 4 MB L2, med-of-3, V620 while the daily server ran):
+  down 10240->320  single  11.68 -> 11.58 us  (1.01x)  bf16 arm at 561 GB/s effective
+  down 10240->320  multi7  54.79 -> 49.83 us  (1.10x)  ~120-132 GB/s (guarded NT=8 loop)
+  up   320->10240  single  24.56 -> 24.55 us  (1.00x)  267 GB/s - latency-bound, not conversion-bound
+  up   320->10240  multi7  70.72 -> 71.32 us  (0.99x)
+  inj  10240->4    single   5.84 ->  5.90 us  (0.99x)  82 KB, L2-resident, launch-latency-bound
+  inj  10240->4    multi7  29.31 -> 22.07 us  (1.33x)  small absolute win, tiny shape
+Arm-vs-arm rel-L1 3e-08 class (max 2e-05), range check 0 inf / 144 subnormals - numerics were never
+the obstacle. The obstacle: S32's 2.1x belonged to the plain gr kernel's conversion-bound loop
+(~30 GB/s effective); the MMVF kernel already hides the bf16->f32 conversion behind in-flight loads
+(561 GB/s on the shape that carries the bytes), so half2 + v_dot2 has nothing to unhide. Weighted
+over the real window mix the ratio sits ~1.0-1.05 - below every adoption bar. Decision: f16-at-load
+PARKED, not reverted: the committed machinery (f16 kernels, in-place conversion, prefill route,
+refusal matrix) stays dormant and default-off, keeps the default path byte-identical, and the
+refusal matrix keeps native mode safe. Daily config runs without STRATA_GR_F16 (removed 11-30).
+Side finding feeding the next candidate: the up projection (320->10240, 160-thread blocks of
+one-pair work, 10240 blocks) runs at 267 GB/s - latency-bound; the grouped small-grid GEMV idea
+targets exactly this shape class, and router fusion sits next to it in the queue.
