@@ -1141,3 +1141,34 @@ md5sum the binaries before an A/B run); (3) the rebased terminal/ needs the rele
 checkout's venv (import regex at server start) - ab_engine must run under
 /home/drewster/git/Strata/.venv/bin/python. Daily server restored on C (build-hip, 0.1.70
 + patches) with GR_F16 and WARP_DPP out of the env.
+
+## Qwen4-35B-A3B bring-up + full tier (2026-12-06)
+
+Build: q4_lite geometry compiled for HIP/gfx1030 from the patched tree (0.1.75.2+patches)
+with `-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1030
+-DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_TESTS=OFF`
+-> /tmp/build-q4lite/strata. Zero compile errors; engine reports 0.1.75.2.
+Model per docs/QWEN4_35B.md: unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_M (35.2 GB, sizes match
+HF metadata), qwen4_split_gguf.py -> trunk40 view (1021 tensors, 320 splits, MTP block
+left out), iq_pack.py --compat-bf16 -> pack-trunk40 (901 tensors, 252 native, arena
+0.75 GiB), uniform expert profile 40x256 (10240 pairs).
+Run config /tmp/q4.json: --pack pack-trunk40 --native/--native-dense-gguf trunk40.gguf
+--ple-gguf shard-2 --expert-profile expert-profile.bin --expert-cache auto --prefill 4096
+--max-context 139264 --kv int8 --spec 2 --vram-reserve-mib 512 --conversation-cache-mib 0.
+Server: ready at 139264 context on 127.0.0.1:8080; 25.5/30 GiB VRAM used; chat probe
+correct ("Paris"); thinking on by default (15/16 completion tokens were reasoning).
+
+Full tier, med-of-3 counted sweeps (n=3, single boot, thinking on, lookup drafting
+spec 2 — no MTP sidecar for Qwen4 yet per the doc), 135168 ctx, 1024 predict:
+
+| tier | PP tok/s | TG tok/s |
+|------|---------:|---------:|
+| 16k  | 1689.7 | 89.7 |
+| 32k  | 1670.3 | 89.3 |
+| 64k  | 1673.2 | 87.2 |
+| 128k | 1659.2 | 83.9 |
+
+Context only (NOT an A/B — different model, drafting differs, thinking on):
+against the daily Qwen3.8 IQ3_S tier record (med-of-3, PP 1033-1044, TG 102.5/101.1/98.8/97.8),
+Qwen4 UD-Q4_K_M is ~+60% PP at every tier and ~-12% TG. Do not treat as a swap
+recommendation without like-for-like runs.
