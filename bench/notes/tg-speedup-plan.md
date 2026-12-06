@@ -1172,3 +1172,24 @@ Context only (NOT an A/B — different model, drafting differs, thinking on):
 against the daily Qwen3.8 IQ3_S tier record (med-of-3, PP 1033-1044, TG 102.5/101.1/98.8/97.8),
 Qwen4 UD-Q4_K_M is ~+60% PP at every tier and ~-12% TG. Do not treat as a swap
 recommendation without like-for-like runs.
+
+### Qwen4 + MTP drafter re-tier (2026-12-06, later)
+
+The first tier ran WITHOUT a drafter: the runtime cannot read the published sidecar
+(fc_* vs nextn.hc_* layout), so --spec 2 was lookup-only. tools/mtp_qwen4_rt.py converts
+the sidecar (2.01 GB -> mtp/rt: dense.bin 1.15 GB + experts.bin 856 MB Q8_0); running
+with --mtp mtp/rt --spec 4 loads a 2.2 GB drafter (VRAM 25.5 -> 27.7 GiB).
+
+Full tier, med-of-3 counted sweeps, same protocol as above, 135168 ctx, 1024 predict:
+
+| tier | PP tok/s | TG tok/s | TG vs no-MTP |
+|------|---------:|---------:|-------------:|
+| 16k  | 1672.1 | 114.5 | +27.6% |
+| 32k  | 1661.0 | 113.9 | +27.5% |
+| 64k  | 1669.1 | 110.4 | +26.6% |
+| 128k | 1656.0 | 104.0 | +24.0% |
+
+Against the daily Qwen3.8 IQ3_S tier record (102.5/99.8/96.5/95.3 TG), Qwen4+MTP now
+decodes FASTER at every tier (+9 to +14%) while keeping ~+60% PP. The "daily is faster
+TG" verdict from the no-drafter run does not hold once the drafter is installed.
+Drafts counters still report None/None (acceptance not surfaced by the harness).
