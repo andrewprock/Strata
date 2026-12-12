@@ -1266,6 +1266,31 @@ slot). TG reads slightly above the record at 32k/64k — within run-to-run sprea
 not a claim. Confirms the daily branch is at its recorded performance: PP
 ~1000-1045, TG ~99-106.
 
+### Combined build: power base + F-2 port (2026-12-13)
+
+The combined candidate = power-base branch + our HC_MIX_H16 (F-2 hc skip-widen)
+cherry-picked onto it (commit 5463d2347, one conflict in prefill.cpp resolved by
+keeping their hc_dot2_upmix/hc_dot2_inject fast paths in front and applying the
+F-2 set_f16_no_widen lever only on the fall-through plain bf16_proj; the
+diagnostic STRATA_HC_UPMIX_CHECK block dropped). Build clean:
+/tmp/build-power-combined/strata.
+
+Full tier (single boot, warmup + med-of-3, daily env stack incl. HC_MIX_H16):
+
+| tier | PP tok/s | TG tok/s | vs power+env | vs daily |
+|------|---------:|---------:|--------------|----------|
+| 16k  | 1203.4 | 103.3 | PP -0.1%, TG -0.9% | PP +20.7%, TG +0.0% |
+| 32k  | 1247.3 | 100.1 | PP -0.3%, TG -4.0% | PP +20.4%, TG -5.2% |
+| 64k  | 1266.1 | 102.3 | PP +0.0%, TG +0.4% | PP +21.2%, TG +1.1% |
+| 128k | 1244.6 |  97.2 | PP -0.2%, TG -1.8% | PP +20.3%, TG -1.4% |
+
+Verdict: HC_MIX_H16 is REDUNDANT on the power base — PP dead even with
+power+env, TG in the wash band. Their hc_dot2 prompt paths supersede F-2.
+The shipping combined candidate is therefore simply power base + our env
+stack (NO_MMVQ_ROWS2, TSUM, NO_PCIE_STAGING; HC_MIX_H16 flag can stay unset).
+Composition result: their patch owns PP (+20% vs daily, supersedes all our
+PP work), our env stack owns TG (+2-5% on their kernels). Both needed.
+
 **Attribution**: The power-strata patch set (~/power-strata-vs-upstream.patch, imported
 as commit a54fb595e on branch power-base) was initially built by **TheLibrarian** from
 the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
