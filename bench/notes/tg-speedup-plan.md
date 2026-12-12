@@ -1291,6 +1291,19 @@ stack (NO_MMVQ_ROWS2, TSUM, NO_PCIE_STAGING; HC_MIX_H16 flag can stay unset).
 Composition result: their patch owns PP (+20% vs daily, supersedes all our
 PP work), our env stack owns TG (+2-5% on their kernels). Both needed.
 
+### Daily driver switched to the combined build (2026-12-13)
+
+The daily config /home/drewster/strata-v620-iq3_s-T9-v6.json now points exe at
+/home/drewster/engines/power-combined/strata (md5 462b0babc6ab32231309c62d947be380;
+copy of /tmp/build-power-combined/strata). Tree = upstream e654c3151 + power-strata
+patch set + F-2 port (branch power-base, commit 5463d2347). Env stack unchanged
+(NO_MMVQ_ROWS2/TSUM/NO_PCIE_STAGING active; HC_MIX_H16 set but measured redundant
+on this base). Previous daily binary = build-hip/strata (0.1.75.2 + our 43 commits),
+config backup at strata-v620-iq3_s-T9-v6.json.bak-pre-power.
+Measured basis: single-boot tiers (PP +20.3-21.2% vs old daily, TG wash) — the
+counterbalanced 4-boot confirmation is still pending and should be run before
+closing the adoption.
+
 **Attribution**: The power-strata patch set (~/power-strata-vs-upstream.patch, imported
 as commit a54fb595e on branch power-base) was initially built by **TheLibrarian** from
 the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
