@@ -1248,6 +1248,24 @@ kernels; HC_MIX_H16 is the one true port candidate (their hc_dot2 path needs a
 semantic merge); their ~30 opt-in flags (DENSE_I8, GDN_TILE, RDNA_Q80, ...) are
 unscreened headroom.
 
+### Daily-driver full tier re-run (2026-12-12/13)
+
+Fresh tier against the live daily server (v620-gfx1030-tuned branch,
+build-hip/strata 0.1.75.2+patches, daily config + env, single boot, warmup +
+med-of-3), same protocol as all tier records:
+
+| tier | PP tok/s | TG tok/s | vs 3-arm C record |
+|------|---------:|---------:|-------------------|
+| 16k  |  997.1 | 103.3 | PP -3.5%, TG +0.8% |
+| 32k  | 1035.7 | 105.6 | PP +0.0%, TG +4.5% |
+| 64k  | 1044.8 | 101.2 | PP +0.1%, TG +2.4% |
+| 128k | 1034.3 |  98.6 | PP -0.2%, TG +0.8% |
+
+PP matches the historical record (the 16k PP dip is the tier's known boot-noise
+slot). TG reads slightly above the record at 32k/64k — within run-to-run spread,
+not a claim. Confirms the daily branch is at its recorded performance: PP
+~1000-1045, TG ~99-106.
+
 **Attribution**: The power-strata patch set (~/power-strata-vs-upstream.patch, imported
 as commit a54fb595e on branch power-base) was initially built by **TheLibrarian** from
 the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
