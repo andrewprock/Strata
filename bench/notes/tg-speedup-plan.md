@@ -1221,6 +1221,33 @@ Candidate next steps: counterbalanced power-vs-daily sweep (4 boots) to confirm 
 screen the opt-in flags (STRATA_DENSE_I8=1/2, STRATA_GDN_TILE, STRATA_RDNA_Q80) on
 this base; then decide adoption path (patch set vs our 43 local commits).
 
+### Env-stack A/B on the power base (2026-12-12)
+
+Discovery: the power-base tier above already ran with 3 of our 4 adopted env flags
+live — STRATA_NO_MMVQ_ROWS2, STRATA_TSUM, STRATA_NO_PCIE_STAGING all exist in the
+e654c3151+patch source and were read from /tmp/power-bench.json's env; only
+STRATA_HC_MIX_H16 is absent there (silently ignored). So the +20% PP result was
+their kernels composed WITH our env stack, not instead of it.
+A arm (env stack stripped -> /tmp/power-bench-noenv.json), same boot count and
+protocol (single boot, warmup + med-of-3):
+
+| tier | PP off | TG off | PP on | TG on | TG delta (on vs off) |
+|------|-------:|-------:|------:|------:|---------------------:|
+| 16k  | 1204.6 | 100.7 | 1204.3 | 104.2 | +3.4% |
+| 32k  | 1240.1 |  99.1 | 1250.7 | 104.3 | +5.2% |
+| 64k  | 1267.1 |  98.2 | 1265.7 | 101.9 | +3.8% |
+| 128k | 1246.9 |  97.2 | 1243.8 |  99.0 | +1.9% |
+
+PP: a dead heat — our env stack adds nothing to their prefill (their prompt-path
+rewrite supersedes; HC_MIX_H16 absent anyway). TG: the stack still pays, +1.9 to
++5.2%, positive at all four tiers, outside the wash band at 32k/64k. n=1 boot per
+arm (med-of-3 sweeps), so counterbalanced confirmation is wanted before adoption,
+but the all-tiers-positive sign is consistent.
+Conclusion: the two change sets compose. Our three env flags keep paying on their
+kernels; HC_MIX_H16 is the one true port candidate (their hc_dot2 path needs a
+semantic merge); their ~30 opt-in flags (DENSE_I8, GDN_TILE, RDNA_Q80, ...) are
+unscreened headroom.
+
 **Attribution**: The power-strata patch set (~/power-strata-vs-upstream.patch, imported
 as commit a54fb595e on branch power-base) was initially built by **TheLibrarian** from
 the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
