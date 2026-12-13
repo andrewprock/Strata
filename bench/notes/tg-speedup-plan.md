@@ -1193,3 +1193,37 @@ Against the daily Qwen3.8 IQ3_S tier record (102.5/99.8/96.5/95.3 TG), Qwen4+MTP
 decodes FASTER at every tier (+9 to +14%) while keeping ~+60% PP. The "daily is faster
 TG" verdict from the no-drafter run does not hold once the drafter is installed.
 Drafts counters still report None/None (acceptance not surfaced by the harness).
+
+## POWER-Strata patch set: build + full tier (2026-12-12)
+
+Source: ~/power-strata-vs-upstream.patch (698 KB, POWER8 ppc64le host's full local tree:
+ppc64le CPU experts, huge pages/NUMA, plus a stack of gfx1030 HIP kernels — RDNA2 QSA
+prompt attention (default on gfx103x), register __shfl_*_sync, i8 dense GEMMs (opt-in),
+GDN tile/hc_dot2 variants (opt-in), STRATA_RDNA_Q80 (opt-in), Q4_OPT for q4_lite).
+Applied to upstream e654c3151 (v0.2.28 line, engine 0.1.75.0) in worktree
+/tmp/v620-power, `git apply` clean (79 files), built HIP/gfx1030 with the usual flags
+-> /tmp/build-power/strata (zero errors). NO local v620 commits included.
+Tier config /tmp/power-bench.json = daily config with exe swapped; daily env (no
+opt-in flags — this is the patch's default path), single boot, warmup + med-of-3:
+
+| tier | PP tok/s | TG tok/s | vs daily C (med-of-3) PP / TG |
+|------|---------:|---------:|------------------------------|
+| 16k  | 1204.3 | 104.2 | +16.6% / +1.7% |
+| 32k  | 1250.7 | 104.3 | +20.8% / +4.5% |
+| 64k  | 1265.7 | 101.9 | +21.3% / +5.6% |
+| 128k | 1243.8 |  99.0 | +20.0% / +3.9% |
+
+PP win is far outside the wash band at every tier. TG is at/above the top of the band
+(n=1 boot, spec-decode inflated, drafts unreadable by the harness). Likely PP carrier:
+the default-on RDNA2 QSA prompt attention + register shuffles; the opt-in int8/GDN/hc
+kernels were NOT enabled — headroom left. No verify timeouts during the run.
+Candidate next steps: counterbalanced power-vs-daily sweep (4 boots) to confirm TG;
+screen the opt-in flags (STRATA_DENSE_I8=1/2, STRATA_GDN_TILE, STRATA_RDNA_Q80) on
+this base; then decide adoption path (patch set vs our 43 local commits).
+
+**Attribution**: The power-strata patch set (~/power-strata-vs-upstream.patch, imported
+as commit a54fb595e on branch power-base) was initially built by **TheLibrarian** from
+the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
+i8_expert2/3, qsa_prompt_attn, rdna_mmvq, hc_dot2 and GDN tile kernels — and the
++20% PP measured on gfx1030 — belongs there; our part was porting/validating it
+(apply, build, tier, env-stack A/B, adoption).
