@@ -1310,3 +1310,40 @@ the hix2 repo (https://github.com/BlivionIaG/hix2). Credit for the i8_dense/2,
 i8_expert2/3, qsa_prompt_attn, rdna_mmvq, hc_dot2 and GDN tile kernels — and the
 +20% PP measured on gfx1030 — belongs there; our part was porting/validating it
 (apply, build, tier, env-stack A/B, adoption).
+
+### Session wrap (2026-12-14)
+
+State: daily driver = Swift-Qwen4-35B-A3B (IQ3_S) on 1M context, engine
+/home/drewster/engines/qwen4/strata, config ~/strata-swift-q4-iq3s.json
+(LAN 0.0.0.0:8080, conv-cache-mib 49664 now set). 541k-token needle test
+passed (recall at 87% depth, ~1420 tok/s effective). Rollback configs kept:
+strata-qwen4-ud-q4km.json (base Qwen4+MTP), strata-v620-iq3_s-T9-v6.json
+(old Flash-Next, .bak-pre-power also present).
+
+Findings recorded this session:
+- Conv-cache does NOT exist in the q4lite engine: q4_main.cpp has zero wiring
+  for it (generate.cpp serve path has 71 refs — Flash-Next only). Within a
+  live session KV reuse is healthy (83% controlled, survives interlopers,
+  101k-token prompt revived in 1 s); across restarts/gaps = full re-prefill.
+  Port scoped but not attempted; watch upstream.
+- GLM-5.3 / GLM-5.3-Flash unsupported (no glm5_next/glm_moe_dsa in upstream);
+  Flash is architecturally close to what we run (GDN + hc + 288-expert MoE)
+  but its 11 full-attn layers need MLA+DSA indexer kernels. Maya-XS (IQ1_S,
+  73 GB) is the bookmark for when glm5_next lands.
+- Slowdown incident root-caused: ComfyUI (port 8188, PID 703684) had held
+  6.6 GB VRAM since Dec 7 -> smaller expert cache -> more RAM fetches. Also
+  one verify-timeout (layer 38) killed an engine; not seen since.
+- Attribution: TheLibrarian / hix2 credit lives inside the power-patch commit
+  (history rewritten, tree byte-identical, pushed). README-gfx1030.md
+  rewritten (297->152 lines) and pushed.
+- pi clients: other-machine access fixed via host 0.0.0.0; summarizer stalling
+  against the single-slot engine is pi-side (point it at a cloud model).
+
+Open items for next session:
+1. Counterbalanced 4-boot: combined build vs old Flash-Next daily (TG parity
+   claim still single-boot; PP +20% is solid).
+2. Screen the power patch's opt-in flags (DENSE_I8=1/2, GDN_TILE, RDNA_Q80,
+   EXPERT_I8E/I8L...) — unscreened headroom on the now-daily base.
+3. Conv-cache port to q4lite (restart/revival economics) or watch upstream.
+4. Swift vs base Qwen4 quality/behavior in real use; borrowed MTP drafter
+   acceptance watch.
