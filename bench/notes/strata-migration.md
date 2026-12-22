@@ -810,3 +810,37 @@ The five loops and the measured phase shares moved to their own document,
 `bench/notes/pp-speedup-record.md` (11-23), together with the consolidated adopted/rejected PP
 tables and the open PP threads (I8 tile retune for the V620, GDN scalar recurrence,
 STRATA_RDNA2_SGEMM). This section keeps the constraint paragraphs as the record of the read.
+
+## 11. Qwen4-35B UD-Q8_K_XL daily on upstream 0.2.37 (12-22)
+
+The daily driver switched models and engines in one step: Qwen3.8-Flash-Next IQ3_S on the
+combined build (§ record, TG ~97-104) → **Qwen4-35B-A3B UD-Q8_K_XL on upstream v0.2.37
+(engine 0.1.89), zero local patches, plus the env stack**. Driver of the move: upstream
+absorbed the Qwen4 work (v0.2.37 "Qwen4-35B-A3B engine overhaul", cost-aware MTP window on
+RDNA2 by default) while geometry went runtime — the engine now reads the model's shape from
+GGUF metadata (`strata::read_geometry`), so the q4lite/Flash-Next binary split is gone even
+though `-DSTRATA_GEOMETRY=q4_lite` remains the right build flag for this card's kernels.
+
+Three-arm ladder, med-of-4 (`bench_strata_tiers.py`, 16k/32k/64k/128k, temp 0):
+
+| arm | PP med | TG 16k | TG 128k |
+|---|---:|---:|---:|
+| combined build 0.1.75.2 + env stack (Q8XL) | 1425 → 1416 | 100.8 | 94.8 |
+| upstream 0.2.37 bare | ~1490 | 119.8 | 115.2 |
+| upstream 0.2.37 + env stack (**adopted**) | 1754 → 1719 | **122.8** | **116.5** |
+
+Net vs the old daily: **TG +20-22%, PP +23%**; the overhaul did the heavy lifting (+19-21% TG
+bare), the env stack composes +19% PP / +2-5% TG on top. TG context degradation tightened to
+-3.8%/-5.1% over 8x context. The -4% "regression" first measured with the daily config was an
+invalid comparison (old engine on the new model) — discarded.
+
+Same-day cross-model check: Flash-Next IQ3_S reproduced its record exactly (PP ~1300,
+TG 106.2/102.4/102.2/98.8 med-of-4, bench arm `strata-v620-iq3_s-T9-v6-bench.json` from
+`~/strata-v620-iq3_s-T9-v6.json` — conv-cache off, KV parking off). Q8XL beats it on every
+axis at ~2x the quant density: +36% PP, +16-20% TG, and now matches its context stability.
+The IQ3_S line is retired from daily duty with honors.
+
+Configs committed on the fork branch: `strata-daily-q8xl.json` / `run-daily-q8xl.sh`
+(daily, env stack), `strata-q8xl.json` (bench), `strata-q8xl-0237*.json` (0.2.37 arms).
+Engine binary: `~/git/strata-0.2.37/build-q4lite/strata` (gfx1030, q4_lite, HIP). Raw runs:
+`llm-benchmark/results/strata_tier_pass_20261222_*.json`.
