@@ -9,6 +9,27 @@ Everything measured is recorded in `bench/notes/` (`tg-speedup-plan.md` is the
 main log; `strata-migration.md` is the master record). This README is the
 short version of where things stand.
 
+## Current state (2026-12-22) — Qwen4-35B-A3B UD-Q8_K_XL
+
+**The daily driver is upstream `v0.2.37` (engine 0.1.89) + the env stack**, serving
+Qwen4-35B-A3B UD-Q8_K_XL (near-lossless 8-bit, 1M context, int8 KV, MTP spec 4).
+`bench_strata_tiers.py` med-of-4:
+
+| tier | PP tok/s | TG tok/s |
+|---|---:|---:|
+| 16k | 1754 | **122.8** |
+| 32k | 1778 | **123.1** |
+| 64k | 1762 | **121.8** |
+| 128k | 1719 | **116.5** |
+
+That is **+22-23% TG and +23% PP** over the 0.1.75.2 daily below, in a ~8.5 bpw
+quant. The 0.2.37 Qwen4 overhaul supersedes the power-base patch set: the old
+combined build (patch set + env stack) measured PP ~1200-1270 / TG ~97-104 on
+UD-Q4_K_XL; plain 0.2.37 already does PP ~1490 / TG ~115-120 on the *heavier*
+Q8_XL, and the env stack composes on top (PP +19%, TG +2-5%). Build and record:
+`README` section "2026-12-22" below; configs `strata-daily-q8xl.json` +
+`run-daily-q8xl.sh`, exe `~/git/strata-0.2.37/build-q4lite/strata`.
+
 ## Current state (2026-12-13)
 
 **The daily driver is the combined build**: upstream `e654c3151` + the
