@@ -150,3 +150,35 @@ and records PP and TG per tier. Rules:
 AMD Radeon PRO V620 (gfx1030, 40 CU, 32 GB GDDR6, ~180 W stock), Threadripper
 PRO 3975WX (32c/64t), 207 GB RAM, local NVMe, Ubuntu 26.04 VM on Proxmox,
 ROCm 10.0. Every number above was measured on this box.
+
+## 2026-12-22 — Qwen4-35B-A3B UD-Q8_K_XL, 1M ctx, upstream v0.2.37 + env stack (new record)
+
+Engine: upstream main at `v0.2.37` (`7c98495a3`), engine 0.1.89, built
+`-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1030
+-DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_BUILD_TYPE=Release` in `~/git/strata-0.2.37/build-q4lite`
+(the overhaul removed the need for the old q4lite/Flash-Next binary split; geometry is
+still compile-time but the 0.2.37 Qwen4 overhaul subsumes the power-base patch set).
+Model: Unsloth UD-Q8_K_XL (62.3 GB, 2 shards) → `q8xl-trunkview.gguf` via
+`qwen4_split_gguf.py` → `packs/q8xl` via `iq_pack.py --compat-bf16`; PLE from shard 2,
+`--ple-io ram`, expert cache auto, int8 KV, 1M context, MTP spec 4 @ min-p 0.5,
+conversation cache auto (daily) / 0 (bench).
+
+The env stack (rows2, TSUM, no-PCIe-staging, GDN_HEAD/GDN_PP, SELECT_SIMT, HC_PERSIST,
+SH_STREAM, PLE_BATCH=1, PREFILL_CPU_SHARE) still composes with the 0.2.37 engine:
+PP +19 %, TG +2-5 % over plain 0.2.37; both together are +22-23 % TG and +23 % PP over
+the 0.1.75.2 daily that ran this morning. Depth-6 MTP A/B from the radiance side was
+not repeated here; spec 4 held on the new engine.
+
+`bench_strata_tiers.py`, med-of-4 (JSONs: `llm-benchmark/results/strata_tier_pass_20261222_06*.json`):
+
+| tier | PP tok/s | TG tok/s |
+|---|---:|---:|
+| 16k | 1754 | **122.8** |
+| 32k | 1778 | **123.1** |
+| 64k | 1762 | **121.8** |
+| 128k | 1719 | **116.5** |
+
+Run history on this card (TG 16k / 128k): 0.1.75.2 daily 100.8 / 94.8 → plain 0.2.37
+119.8 / 115.2 → **0.2.37 + env stack 122.8 / 116.5**. Configs: `strata-q8xl.json` (bench),
+`strata-q8xl-0237-envstack.json` (record arm), `strata-daily-q8xl.json` (daily, now on the
+0.2.37 exe), `run-daily-q8xl.sh`.

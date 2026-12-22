@@ -1,0 +1,52 @@
+{
+  "exe": "/home/drewster/git/strata-0.2.37/build-q4lite/strata",
+  "args": [
+    "--pack",
+    "/home/drewster/git/Strata-data/packs/q8xl",
+    "--native",
+    "/var/lib/ollama/gguf/unsloth/Qwen4-35B-A3B-UD-Q8_K_XL/q8xl-trunkview.gguf",
+    "--native-dense-gguf",
+    "/var/lib/ollama/gguf/unsloth/Qwen4-35B-A3B-UD-Q8_K_XL/q8xl-trunkview.gguf",
+    "--expert-profile",
+    "/home/drewster/git/Strata-data/models/qwen4-35b-a3b/expert-profile.bin",
+    "--ple-gguf",
+    "/var/lib/ollama/gguf/unsloth/Qwen4-35B-A3B-UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp",
+    "/home/drewster/git/Strata-data/models/qwen4-35b-a3b/mtp/rt",
+    "--max-context",
+    "1048576",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "32768",
+    "--ple-io",
+    "ram",
+    "--vram-reserve-mib",
+    "512",
+    "--conversation-cache-mib",
+    "0"
+  ],
+  "cwd": "/home/drewster/git/v620-gfx1030-tuned",
+  "tokenizer": "/home/drewster/git/Strata-data/packs/q8xl/tokenizer",
+  "model_name": "qwen4-35b-a3b-ud-q8xl",
+  "log": "/home/drewster/git/v620-gfx1030-tuned/strata-q8xl-0237.log",
+  "lib_dirs": [
+    "/opt/rocm/lib"
+  ],
+  "port": 8080,
+  "backend": "hip",
+  "env": {
+    "STRATA_WATCHDOG_S": "300",
+    "STRATA_PREFILL_TIMING": "1",
+    "STRATA_PLE_BATCH": "0",
+    "STRATA_HIP_PROMPT_F16": "1"
+  }
+}
