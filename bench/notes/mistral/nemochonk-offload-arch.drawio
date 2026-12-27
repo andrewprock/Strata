@@ -1,0 +1,90 @@
+<mxfile host="app.diagrams.net" modified="2026-12-27T05:20:00.000Z" agent="pi" version="24.0.0" type="device">
+  <diagram id="radiance" name="1 — Radiance: stage-to-device">
+    <mxGraphModel dx="1600" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1650" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="title" value="Radiance (fork @905014e1, gfx1030) — MoE decode offload: STAGE-TO-DEVICE" style="text;html=1;fontSize=22;fontStyle=1;align=left;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="30" width="1100" height="40" as="geometry"/>
+        </mxCell>
+        <mxCell id="vrambox" value="GPU / VRAM — 30 GB card (31.9/32 GB used)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=14;fontStyle=1;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="60" y="100" width="420" height="380" as="geometry"/>
+        </mxCell>
+        <mxCell id="trunk" value="Trunk (bf16) ~10 GB&#10;+ KV cache fp8 (262k ctx) 9.7 GB" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="90" y="150" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="hotexp" value="Hot experts ≈12 GB&#10;≈27% of the 45 GB expert set&#10;(LFU heat engine picks the set)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="90" y="230" width="360" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="gpubusy" value="GPU 99% busy — mostly DMA staging,&#10;not useful math" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="90" y="320" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="kvnote" value="MTP drafter works (draft 3/3 accepted)&#10;but decode is ~1.5 steps/s" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="90" y="400" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="hostbox" value="Host RAM — pinned expert pool (64 GB)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=14;fontStyle=1;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="1170" y="100" width="420" height="200" as="geometry"/>
+        </mxCell>
+        <mxCell id="coldexp" value="Cold experts ≈33 GB&#10;resident in host RAM (never on GPU)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="160" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="pcie" value="PCIe Gen4 x16: per-expert DMA&#10;~190 transfers / token&#10;~3 MB each, ~3 ms round-trip each" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;fontStyle=1;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="560" y="180" width="330" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="e1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#b85450;strokeWidth=3;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="hotexp" target="pcie">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#b85450;strokeWidth=3;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="pcie" target="coldexp">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="latnote" value="≈650 ms of staging per token&#10;→ TG ≈ 5 tok/s (warm)&#10;LATENCY-bound, not bandwidth-bound:&#10;0.9 GB/token would take only ~30 ms&#10;if it were one batched transfer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=13;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="560" y="320" width="360" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="loop" value="Decode loop, per token:&#10;1. router picks top-10 experts × 28 MoE layers&#10;2. expert in VRAM?  →  compute on GPU&#10;3. expert cold?  →  request PCIe DMA per expert → GPU waits (sync) → compute" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;align=left;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="540" width="1530" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="verdict" value="Fork's own TP1 answer: all_vram + a container that fits (IQ2R-XL, ~37 GB) — &quot;don't page&quot;.&#10;Their Flash-422B offloaded run (TP4): 15.4 tok/s pre-warmed — same architecture, same floor. PP ≈110 tok/s (vs Strata 378)." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;fontStyle=1;align=left;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="670" width="1530" height="80" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="strata" name="2 — Strata: compute-on-host">
+    <mxGraphModel dx="1600" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1650" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="title" value="Strata (0.2.44, HIP) — NemoChonk port MoE decode offload: COMPUTE-ON-HOST" style="text;html=1;fontSize=22;fontStyle=1;align=left;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="30" width="1100" height="40" as="geometry"/>
+        </mxCell>
+        <mxCell id="vrambox" value="GPU / VRAM — 30 GB card" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=14;fontStyle=1;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="60" y="100" width="420" height="300" as="geometry"/>
+        </mxCell>
+        <mxCell id="trunk" value="Trunk ~5 GB&#10;+ KV cache q8_0 (262k ctx) ~6.6 GB" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="90" y="150" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="hotexp" value="Hot experts ≈22–24 GB&#10;≈50% of the 46 GB expert set" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="90" y="230" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="hostbox" value="Host RAM — cold experts ≈46 GiB (resident, no staging)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=14;fontStyle=1;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="1170" y="100" width="420" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="cpubox" value="CPU — 29 AVX2 threads&#10;cold-expert FFN computed HERE,&#10;on the expert weights in place" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="1170" y="280" width="420" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="nopcie" value="NO per-expert DMA&#10;no PCIe round-trip, no GPU stall" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="560" y="200" width="330" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="loop" value="Decode loop, per token:&#10;1. router picks top-10 experts × 28 MoE layers&#10;2. expert in VRAM?  →  compute on GPU&#10;3. expert cold?  →  dispatch the FFN to CPU threads → compute concurrently → result back. GPU never waits on transfers." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;align=left;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="470" width="1530" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="res" value="Result: TG 78 → 64 (16k → 128k), MTP d=2 acceptance 78–86% — 15× faster than Radiance's TP1 page-in decode" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;fontStyle=1;align=left;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="600" width="1530" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="notes" value="Where Strata actually loses: prefill (PP 378 vs its own Qwen4 1754) — the same nc_tc_ok() HIP gate that blocks tensor cores also blocks the PCIe prefill stager,&#10;forcing GDP prefill GEMMs to FP32 hipBLAS and cold prefill experts to CPU. Fixable (tiered plan: gate split, i8 prefill GEMM), decode is not the issue." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;align=left;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="60" y="670" width="1530" height="70" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

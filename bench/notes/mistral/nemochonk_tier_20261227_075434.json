@@ -1,0 +1,304 @@
+{
+  "model": "nemochonk-nano-95b-iq3s",
+  "protocol": "med-of-4 streaming",
+  "runs": {
+    "16": [
+      {
+        "tier": "16k",
+        "prompt_chars": 67284,
+        "prompt_tokens": 16847,
+        "ttft_s": 18.05,
+        "pp_tps": 933.1,
+        "gen_tokens": 329,
+        "streamed_chunks": 327,
+        "cached_tokens": 0,
+        "gen_s": 4.6,
+        "tg_tps": 71.4,
+        "wall_s": 22.7,
+        "finish": "stop"
+      },
+      {
+        "tier": "16k",
+        "prompt_chars": 67284,
+        "prompt_tokens": 16838,
+        "ttft_s": 18.27,
+        "pp_tps": 921.6,
+        "gen_tokens": 328,
+        "streamed_chunks": 326,
+        "cached_tokens": 0,
+        "gen_s": 4.59,
+        "tg_tps": 71.3,
+        "wall_s": 22.9,
+        "finish": "stop"
+      },
+      {
+        "tier": "16k",
+        "prompt_chars": 67284,
+        "prompt_tokens": 16829,
+        "ttft_s": 18.42,
+        "pp_tps": 913.8,
+        "gen_tokens": 305,
+        "streamed_chunks": 303,
+        "cached_tokens": 0,
+        "gen_s": 4.14,
+        "tg_tps": 73.5,
+        "wall_s": 22.6,
+        "finish": "stop"
+      },
+      {
+        "tier": "16k",
+        "prompt_chars": 67284,
+        "prompt_tokens": 16829,
+        "ttft_s": 18.55,
+        "pp_tps": 907.2,
+        "gen_tokens": 329,
+        "streamed_chunks": 327,
+        "cached_tokens": 0,
+        "gen_s": 4.5,
+        "tg_tps": 72.9,
+        "wall_s": 23.1,
+        "finish": "stop"
+      }
+    ],
+    "32": [
+      {
+        "tier": "32k",
+        "prompt_chars": 133885,
+        "prompt_tokens": 33563,
+        "ttft_s": 38.27,
+        "pp_tps": 876.9,
+        "gen_tokens": 321,
+        "streamed_chunks": 319,
+        "cached_tokens": 0,
+        "gen_s": 4.39,
+        "tg_tps": 72.9,
+        "wall_s": 42.7,
+        "finish": "stop"
+      },
+      {
+        "tier": "32k",
+        "prompt_chars": 133885,
+        "prompt_tokens": 33581,
+        "ttft_s": 38.65,
+        "pp_tps": 869.0,
+        "gen_tokens": 334,
+        "streamed_chunks": 332,
+        "cached_tokens": 0,
+        "gen_s": 4.62,
+        "tg_tps": 72.1,
+        "wall_s": 43.3,
+        "finish": "stop"
+      },
+      {
+        "tier": "32k",
+        "prompt_chars": 133885,
+        "prompt_tokens": 33566,
+        "ttft_s": 38.84,
+        "pp_tps": 864.3,
+        "gen_tokens": 337,
+        "streamed_chunks": 335,
+        "cached_tokens": 0,
+        "gen_s": 4.67,
+        "tg_tps": 72.0,
+        "wall_s": 43.5,
+        "finish": "stop"
+      },
+      {
+        "tier": "32k",
+        "prompt_chars": 133885,
+        "prompt_tokens": 33576,
+        "ttft_s": 38.98,
+        "pp_tps": 861.5,
+        "gen_tokens": 329,
+        "streamed_chunks": 327,
+        "cached_tokens": 0,
+        "gen_s": 4.55,
+        "tg_tps": 72.1,
+        "wall_s": 43.6,
+        "finish": "stop"
+      }
+    ],
+    "64": [
+      {
+        "tier": "64k",
+        "prompt_chars": 267768,
+        "prompt_tokens": 67046,
+        "ttft_s": 82.03,
+        "pp_tps": 817.3,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.32,
+        "tg_tps": 79.5,
+        "wall_s": 86.4,
+        "finish": "length"
+      },
+      {
+        "tier": "64k",
+        "prompt_chars": 267768,
+        "prompt_tokens": 67043,
+        "ttft_s": 82.33,
+        "pp_tps": 814.3,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.25,
+        "tg_tps": 81.0,
+        "wall_s": 86.6,
+        "finish": "length"
+      },
+      {
+        "tier": "64k",
+        "prompt_chars": 267768,
+        "prompt_tokens": 67046,
+        "ttft_s": 82.51,
+        "pp_tps": 812.6,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.29,
+        "tg_tps": 80.2,
+        "wall_s": 86.8,
+        "finish": "length"
+      },
+      {
+        "tier": "64k",
+        "prompt_chars": 267768,
+        "prompt_tokens": 67043,
+        "ttft_s": 82.6,
+        "pp_tps": 811.7,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.63,
+        "tg_tps": 74.3,
+        "wall_s": 87.2,
+        "finish": "length"
+      }
+    ],
+    "128": [
+      {
+        "tier": "128k",
+        "prompt_chars": 534092,
+        "prompt_tokens": 133977,
+        "ttft_s": 184.41,
+        "pp_tps": 726.5,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.39,
+        "tg_tps": 78.3,
+        "wall_s": 188.8,
+        "finish": "length"
+      },
+      {
+        "tier": "128k",
+        "prompt_chars": 534092,
+        "prompt_tokens": 133979,
+        "ttft_s": 184.61,
+        "pp_tps": 725.8,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.41,
+        "tg_tps": 78.1,
+        "wall_s": 189.0,
+        "finish": "length"
+      },
+      {
+        "tier": "128k",
+        "prompt_chars": 534092,
+        "prompt_tokens": 133970,
+        "ttft_s": 184.6,
+        "pp_tps": 725.7,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.35,
+        "tg_tps": 79.0,
+        "wall_s": 189.0,
+        "finish": "length"
+      },
+      {
+        "tier": "128k",
+        "prompt_chars": 534092,
+        "prompt_tokens": 133965,
+        "ttft_s": 184.63,
+        "pp_tps": 725.6,
+        "gen_tokens": 345,
+        "streamed_chunks": 345,
+        "cached_tokens": 0,
+        "gen_s": 4.37,
+        "tg_tps": 78.7,
+        "wall_s": 189.0,
+        "finish": "length"
+      }
+    ]
+  },
+  "summary": {
+    "16": {
+      "pp_med": 921.6,
+      "tg_med": 72.9,
+      "tg_runs": [
+        71.4,
+        71.3,
+        73.5,
+        72.9
+      ],
+      "pp_runs": [
+        933.1,
+        921.6,
+        913.8,
+        907.2
+      ]
+    },
+    "32": {
+      "pp_med": 869.0,
+      "tg_med": 72.1,
+      "tg_runs": [
+        72.9,
+        72.1,
+        72.0,
+        72.1
+      ],
+      "pp_runs": [
+        876.9,
+        869.0,
+        864.3,
+        861.5
+      ]
+    },
+    "64": {
+      "pp_med": 814.3,
+      "tg_med": 80.2,
+      "tg_runs": [
+        79.5,
+        81.0,
+        80.2,
+        74.3
+      ],
+      "pp_runs": [
+        817.3,
+        814.3,
+        812.6,
+        811.7
+      ]
+    },
+    "128": {
+      "pp_med": 725.8,
+      "tg_med": 78.7,
+      "tg_runs": [
+        78.3,
+        78.1,
+        79.0,
+        78.7
+      ],
+      "pp_runs": [
+        726.5,
+        725.8,
+        725.7,
+        725.6
+      ]
+    }
+  }
+}

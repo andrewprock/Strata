@@ -1,0 +1,16 @@
+{
+  "arch": "nemochonk",
+  "exe": "/home/drewster/git/strata-pr11686/engine/src/nemochonk/build-hip-nc-pr/ncx",
+  "args": [
+    "--model",
+    "/var/lib/ollama/gguf/gsq-rco/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+    "--kv",
+    "q8_0",
+    "--ctx",
+    "262144"
+  ],
+  "nemochonk_dmtp5": "/var/lib/ollama/gguf/gsq-rco/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "cwd": "/home/drewster/git/strata-pr11686/terminal",
+  "tokenizer": "/home/drewster/git/Strata-data/packs/nemochonk-nano/tokenizer-serve",
+  "model_name": "nemochonk-nano-95b-iq3s"
+}
