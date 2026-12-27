@@ -33,8 +33,10 @@ v0.2.44 pull check (12-27): main `464a7bde8` (engine 0.1.96) + env stack matched
 (1740/1762/1750/1711) but measured ~5% lower TG at every tier (115.8/115.8/114.0/109.8).
 Root cause found (12-27): `d9725c33f` dropped `STRATA_PCIE_SIDE=1` from the gfx103
 defaults; restoring it brings the full tier back to TG 119.9/121.5/120.5/115.9 (med-of-4;
-0.2.37 daily is 122.0/121.8/120.4/116.5). Fix branch staged, not merged yet — **daily stays
-on 0.2.37 until then**. Record and next steps: `bench/notes/strata-migration.md` §13.
+0.2.37 daily is 122.0/121.8/120.4/116.5). Fix committed and pushed
+(`fix/gfx103-pcie-side-default`), PR #12051 open on Niko1221/Strata; workaround config
+`strata-q8xl-0244-envstack.json` has `STRATA_PCIE_SIDE=1`. **Daily stays on 0.2.37 until
+merged** (it is restored on 8080). Record and next steps: `bench/notes/strata-migration.md` §13.
 
 ## Current state (2026-12-13)
 

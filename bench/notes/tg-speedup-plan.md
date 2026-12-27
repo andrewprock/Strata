@@ -1358,13 +1358,15 @@ brings the full tier back (TG 119.9/121.5/120.5/115.9 vs A 122.0/121.8/120.4/116
 no-MTP smoke 94.2 -> 99.7, and A with `PCIE_SIDE=0` drops to 94.5). No decode kernel
 changed — it is purely the default switch.
 
-Fix staged uncommitted in `~/git/strata-pcie-fix`, branch `fix/gfx103-pcie-side-default`
-(one line in engine/include/strata/core/gfx103_extra.hpp, VERIFY_ASYNC_LAUNCH/PAL_SDMA
-stay opt-in). PR not opened yet. Daily driver not restored (8080 has a bench server).
+Committed and pushed in `~/git/strata-pcie-fix`, branch `fix/gfx103-pcie-side-default`
+(`3c4e01861`, one line in engine/include/strata/core/gfx103_extra.hpp,
+VERIFY_ASYNC_LAUNCH/PAL_SDMA stay opt-in). Built with §12 flags; startup log shows 22
+switches incl PCIE_SIDE with no env var; 16k no-MTP smoke 100.1 TG / 19.91 ms/decode-step.
+PR **Niko1221/Strata#12051** opened.
 
-Next session:
-1. Commit/build/push `fix/gfx103-pcie-side-default`, open PR to Niko1221/Strata.
-2. Add `STRATA_PCIE_SIDE=1` to `strata-q8xl-0244-envstack.json` as the workaround config.
-3. Restore daily on 8080 (`run-daily-q8xl.sh`), stop the bench server by PID.
-4. Cleanup `~/git/strata-bisect` (invalid bisect state).
+Also done: `STRATA_PCIE_SIDE=1` added to `strata-q8xl-0244-envstack.json` (`40e426070`);
+daily restored on 8080 (`run-daily-q8xl.sh`, engine 0.1.89, `OK` smoke passes); the
+`~/git/strata-bisect` worktree reset and removed; `/tmp/bins` and raw JSONs kept.
+Decision: daily stays on v0.2.37 + env until PR #12051 lands (0.2.44 + PCIE_SIDE only reaches
+parity). If switching earlier, use the updated env-stack config with the workaround.
 Details: strata-migration.md §13.
