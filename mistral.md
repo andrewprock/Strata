@@ -310,3 +310,19 @@ with stdin held open (e.g. `... < <(sleep 60)`).
 | harness | `bench/notes/mistral/bench_nemochonk_tiers.py` |
 | offload diagram | `bench/notes/mistral/nemochonk-offload-arch.drawio` |
 | Q8XL daily (restore) | `~/git/v620-gfx1030-tuned/run-daily-q8xl.sh` (0.2.37, TG ~122/PP ~1750) |
+
+---
+
+## 9. Crossover check: Q8XL patches on M5N (2026-12-27)
+
+- The Q8XL `STRATA_*` env stack is trunk-engine only; `ncx` reads none of it (binary has only 6 unrelated `STRATA_*` switches and no `STRATA_PCIE_SIDE`).
+- RDNA2 DPP lane exchanges (our `prb`/wave-reduce idea) are already in `ncx` upstream: `ncx_hip_dpp.cuh` (c9a9ee565) and the `wsum32` DPP helper in `ncx_hip_iq.cuh` (0f97bb8b3).
+- F-2 HC skip-widen targets the trunk Qwen4 prefill GEMM widen; ncx uses its own fused wide-stream kernels (`qlin_write`, `launch_wide_step`, `nc_wide_read_rmsnorm`), so there is no direct port.
+- Tried porting our VOP3P `dp4a_z` inline asm (from `v620-0215-f2-mmq`) into `ncx_hip_iq.cuh::dot8_dp4a` on both zero-accumulator calls. Built `ncx`, 16k tier (4 runs each, same session, baseline binary swapped back):
+  - baseline: PP **921.4** / TG **71.9** tok/s
+  - `dp4a_z`: PP **918.5** / TG **72.1** tok/s — wash, reverted (no source change kept)
+  - Raw: `bench/notes/mistral/nemochonk_tier_20261227_231008.json` (base), `..._231203.json` (dp4a_z)
+- Tried the existing ncx overlap flags that mirror our gfx1030 shared/stream patches (off by default on HIP): `NCX_SH_EARLY=1 NCX_DOWN_PAR=1`:
+  - 16k: PP **900.2** / TG **73.9** tok/s (`..._231359.json`); PP -2.3%, TG +~2% but run-order/pool-warming bias, not adopted; needs interleaved A/B.
+- Verdict: no direct code port from the Q8XL patch set improves M5N. The next lever is ncx-specific tuning for the V620 32 GB regime (its RDNA2 table was measured on a 12 GB RX 6700 XT): `NCX_SH_EARLY`/`NCX_DOWN_PAR`, `NCX_TMAX`, `NCX_HIP_R4`, `NCX_W1R`/`W2P`, etc.
+- Port 8080 was restored to the Q8XL daily driver (engine 0.1.96, `STRATA_PCIE_SIDE=1`); M5N worktree clean, build binary restored to baseline (`md5 9ffd2d21...`).
