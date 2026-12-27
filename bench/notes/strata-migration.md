@@ -949,7 +949,9 @@ VERIFY_ASYNC_LAUNCH / PAL_SDMA opt-in).
 
 ### Decision (12-27 evening)
 
-- Daily stays on **v0.2.37 + env stack** until PR #12051 lands: restoring PCIE_SIDE brings
-  v0.2.44 back to parity with A (0-1.7% TG, PP equal), not ahead, so there is no reason to
-  run the workaround on the daily. If switching to 0.2.44 before the PR merges, use the
-  committed `strata-q8xl-0244-envstack.json` (it carries `STRATA_PCIE_SIDE=1`).
+- Daily **switched to v0.2.44 (engine 0.1.96) + env stack + runtime `STRATA_PCIE_SIDE=1`**
+  (`strata-daily-q8xl.json`: exe `~/git/Strata/build-q4lite-0244/strata`, env carries the flag),
+  no source change needed for our deployment. Restarted on 8080; child env verified
+  `STRATA_PCIE_SIDE=1`, `OK` smoke passes. 0.2.44 + flag is within 0-1.7% TG of 0.2.37 on the
+  tier bench (PP equal). PR #12051 stays open for an upstream default change but no longer
+  blocks daily; the code-fix build (`build-q4lite-fix`) remains the validation artifact.

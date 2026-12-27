@@ -1,5 +1,5 @@
 {
-  "exe": "/home/drewster/git/strata-0.2.37/build-q4lite/strata",
+  "exe": "/home/drewster/git/Strata/build-q4lite-0244/strata",
   "args": [
     "--pack",
     "/home/drewster/git/Strata-data/packs/q8xl",
@@ -54,6 +54,7 @@
     "STRATA_HC_PERSIST": "1",
     "STRATA_SH_STREAM": "1",
     "STRATA_PLE_BATCH": "1",
-    "STRATA_PREFILL_CPU_SHARE": "1"
+    "STRATA_PREFILL_CPU_SHARE": "1",
+    "STRATA_PCIE_SIDE": "1"
   }
 }

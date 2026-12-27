@@ -11,8 +11,10 @@ short version of where things stand.
 
 ## Current state (2026-12-22) — Qwen4-35B-A3B UD-Q8_K_XL
 
-**The daily driver is upstream `v0.2.37` (engine 0.1.89) + the env stack**, serving
-Qwen4-35B-A3B UD-Q8_K_XL (near-lossless 8-bit, 1M context, int8 KV, MTP spec 4).
+**The daily driver is upstream `v0.2.44` (engine 0.1.96) + the env stack +
+`STRATA_PCIE_SIDE=1`**, serving Qwen4-35B-A3B UD-Q8_K_XL (near-lossless 8-bit, 1M context,
+int8 KV, MTP spec 4). The tier table below was recorded on `v0.2.37` (engine 0.1.89) + env;
+0.2.44 + `PCIE_SIDE` matches it within noise.
 `bench_strata_tiers.py` med-of-4:
 
 | tier | PP tok/s | TG tok/s |
@@ -35,8 +37,9 @@ Root cause found (12-27): `d9725c33f` dropped `STRATA_PCIE_SIDE=1` from the gfx1
 defaults; restoring it brings the full tier back to TG 119.9/121.5/120.5/115.9 (med-of-4;
 0.2.37 daily is 122.0/121.8/120.4/116.5). Fix committed and pushed
 (`fix/gfx103-pcie-side-default`), PR #12051 open on Niko1221/Strata; workaround config
-`strata-q8xl-0244-envstack.json` has `STRATA_PCIE_SIDE=1`. **Daily stays on 0.2.37 until
-merged** (it is restored on 8080). Record and next steps: `bench/notes/strata-migration.md` §13.
+`strata-q8xl-0244-envstack.json` has `STRATA_PCIE_SIDE=1`. **Daily is now 0.2.44 + env +
+`STRATA_PCIE_SIDE=1`** (`strata-daily-q8xl.json`, restored on 8080); PR remains open
+upstream but no longer blocks daily. Record and next steps: `bench/notes/strata-migration.md` §13.
 
 ## Current state (2026-12-13)
 

@@ -1365,8 +1365,8 @@ switches incl PCIE_SIDE with no env var; 16k no-MTP smoke 100.1 TG / 19.91 ms/de
 PR **Niko1221/Strata#12051** opened.
 
 Also done: `STRATA_PCIE_SIDE=1` added to `strata-q8xl-0244-envstack.json` (`40e426070`);
-daily restored on 8080 (`run-daily-q8xl.sh`, engine 0.1.89, `OK` smoke passes); the
 `~/git/strata-bisect` worktree reset and removed; `/tmp/bins` and raw JSONs kept.
-Decision: daily stays on v0.2.37 + env until PR #12051 lands (0.2.44 + PCIE_SIDE only reaches
-parity). If switching earlier, use the updated env-stack config with the workaround.
+Later decision: daily **switched to v0.2.44 (engine 0.1.96) + env stack + runtime
+`STRATA_PCIE_SIDE=1`** via `strata-daily-q8xl.json` (exe `build-q4lite-0244/strata`), restarted
+on 8080 with the `OK` smoke passing; PR #12051 remains open upstream but does not block daily.
 Details: strata-migration.md §13.
