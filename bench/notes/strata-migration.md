@@ -879,3 +879,76 @@ Build (main v0.2.44): `cmake -S engine -B build-q4lite-0244 -G Ninja -DCMAKE_BUI
 (bare), `strata-q8xl-0244-envstack.json` (env stack) — the 0.2.37 arm configs with the exe
 swapped. Raw runs: `llm-benchmark/results/strata_tier_pass_20261227_0839..0846.json` (A),
 `..._0851..0900.json` (B), `..._0905..0913.json` (C).
+
+
+## 13. v0.2.44 TG regression root-caused (12-27): `STRATA_PCIE_SIDE` default dropped
+
+Follow-up to §12 (same day; supersedes its closing guess about bisecting the decode lane).
+The ~5% TG loss on v0.2.44 was not a slow decode kernel: it is the gfx103 default
+`STRATA_PCIE_SIDE=1` removed by `d9725c33fdb766801ecc8da3ebca9c4bc30ef95f` (2026-12-22,
+"hip(rdna2): remove STRATA_PCIE_SIDE, VERIFY_ASYNC_LAUNCH, PAL_SDMA from gfx103 defaults
+(#10752, #10720)"). The startup log shows it directly: v0.2.37 lists 22 gfx103 exact speed
+switches including PCIE_SIDE; v0.2.44 lists 21. Expert cache hit (97.4 vs 97.5%), KV VRAM
+hit (98.47% both), host decode time, plan/actq/jobs and CPU experts are all identical.
+
+### How it was isolated
+
+- A git bisect (`~/git/strata-bisect`, `7c98495a3..464a7bde8`) with a 16k TG smoke was
+  confounded: TG includes MTP acceptance and the adaptive draft window. Midpoints
+  110a8977b (0.1.92), aa498cb89 (0.1.93), 8ded9d3f6 / 335b465c1 / 8577465b0 (0.1.94),
+  0f97bb8b3 / 16b9456da (0.1.95) all looked "good" on TG while the gap sat in ms/decode-step.
+  The clean probe is the 16k tier with `"mtp": false` in the config (suffix drafts only,
+  identical draft counts 171/300 every pass) and `STRATA_DECODE_TIMING=1`; take the median
+  of warm passes (3-5). `STRATA_DECODE_TIMING` showed the whole gap in GPU-reach wait
+  (17.03 -> 18.08 ms/window), nothing on the host side.
+
+| arm (16k smoke, no MTP) | TG tok/s | ms/decode-step |
+|---|---:|---:|
+| A: v0.2.37 + env (0.1.89) | 100.4 | 20.09 |
+| C: v0.2.44 + env (0.1.96) | 94.2 | 21.12 |
+| C + `STRATA_PCIE_SIDE=1` | 99.7 | 20.01 |
+| A + `STRATA_PCIE_SIDE=0` | 94.5 | 21.05 |
+
+Daily MTP-on 16k smoke confirms the same switch: A 128.7 TG / 30.58 ms, C 122.1 / 32.38,
+C + `PCIE_SIDE=1` 129.1 / 30.91.
+
+### Full-tier verification (med-of-4, `bench_strata_tiers.py`, 16k/32k/64k/128k, temp 0)
+
+| arm | PP med | TG med |
+|---|---|---|
+| A: v0.2.37 + env | 1747.6 / 1771.8 / 1746.7 / 1715.7 | 122.0 / 121.8 / 120.4 / 116.5 |
+| C: v0.2.44 + env | 1740.5 / 1761.8 / 1750.0 / 1710.8 | 115.8 / 115.8 / 114.0 / 109.8 |
+| v0.2.44 + env + `PCIE_SIDE=1` | 1735.7 / 1760.2 / 1747.7 / 1715.0 | **119.9 / 121.5 / 120.5 / 115.9** |
+
+Fix side recovers C -> fix **+3.5 / +4.9 / +5.7 / +5.6 %** TG and matches A within 0-1.7%.
+Raw runs: `llm-benchmark/results/strata_tier_pass_20261227_193223.json`, `_193458`,
+`_193735`, `_194012` (fix arm); §12 has the A/B/C files. No decode kernel in the Qwen4 lane
+changed in the range; the culprit is a gfx103 default (upstream removed the three defaults
+citing a -22..-29% MTP decode regression on discrete RDNA2; our V620/Linux/Qwen4/env-stack
+measurement is the opposite for PCIE_SIDE, so the PR re-enables only PCIE_SIDE and leaves
+VERIFY_ASYNC_LAUNCH / PAL_SDMA opt-in).
+
+### Fix state (staged, not committed/pushed)
+
+- Worktree `~/git/strata-pcie-fix`, branch `fix/gfx103-pcie-side-default` off `464a7bde8`.
+  Uncommitted one-file edit `engine/include/strata/core/gfx103_extra.hpp` (+5/-2): re-adds
+  `{"STRATA_PCIE_SIDE", "1"}` to `gfx103_discrete_exact_env`, comments updated; no tests
+  reference these defaults.
+- `~/git/strata-bisect` is mid-bisect with invalid good marks -> reset/remove.
+- Port 8080 is a bench leftover: v0.2.44 + env + `PCIE_SIDE=1` from `/tmp/cfg-C-env-pcie.json`;
+  the Q8XL daily driver (v0.2.37 + env) is **not** running.
+
+### Next steps (next session)
+
+1. Commit + build `strata-pcie-fix` (cmake flags as §12; startup log should show "22 exact
+   speed switches" incl. PCIE_SIDE with no env var), run the 16k smoke, push
+   `fix/gfx103-pcie-side-default` to `fork` (andrewprock/Strata), open PR to `Niko1221/Strata`
+   main (`gh` authenticated as andrewprock) with the tables above and the conflict note.
+2. Add `"STRATA_PCIE_SIDE": "1"` to `strata-q8xl-0244-envstack.json` (workaround / fixed arm)
+   and commit it.
+3. Restore daily on 8080: stop the bench server by PID from `ss -tlnp` (no `pkill -f`), start
+   `run-daily-q8xl.sh`, verify the `OK` smoke.
+4. Cleanup `~/git/strata-bisect` (`git bisect reset` + remove worktree); keep
+   `/tmp/bins/strata-0237|0244` and the raw JSONs.
+5. Decide daily: stay on 0.2.37 + env, or move to 0.2.44 + env + `PCIE_SIDE=1` with the
+   workaround until the PR lands.

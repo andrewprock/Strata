@@ -29,9 +29,12 @@ UD-Q4_K_XL; plain 0.2.37 already does PP ~1490 / TG ~115-120 on the *heavier*
 Q8_XL, and the env stack composes on top (PP +19%, TG +2-5%). Build and record:
 `README` section "2026-12-22" below; configs `strata-daily-q8xl.json` +
 `run-daily-q8xl.sh`, exe `~/git/strata-0.2.37/build-q4lite/strata`.
-v0.2.44 pull check (12-27): main `464a7bde8` (engine 0.1.96) + env stack matches PP
-(1740/1762/1750/1711) but is ~5% lower TG at every tier (115.8/115.8/114.0/109.8);
-**not adopted, daily stays on 0.2.37**. Record: `bench/notes/strata-migration.md` §12.
+v0.2.44 pull check (12-27): main `464a7bde8` (engine 0.1.96) + env stack matched PP
+(1740/1762/1750/1711) but measured ~5% lower TG at every tier (115.8/115.8/114.0/109.8).
+Root cause found (12-27): `d9725c33f` dropped `STRATA_PCIE_SIDE=1` from the gfx103
+defaults; restoring it brings the full tier back to TG 119.9/121.5/120.5/115.9 (med-of-4;
+0.2.37 daily is 122.0/121.8/120.4/116.5). Fix branch staged, not merged yet — **daily stays
+on 0.2.37 until then**. Record and next steps: `bench/notes/strata-migration.md` §13.
 
 ## Current state (2026-12-13)
 

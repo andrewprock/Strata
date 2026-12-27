@@ -1347,3 +1347,24 @@ Open items for next session:
 3. Conv-cache port to q4lite (restart/revival economics) or watch upstream.
 4. Swift vs base Qwen4 quality/behavior in real use; borrowed MTP drafter
    acceptance watch.
+
+
+### Session wrap (2026-12-27): v0.2.44 TG regression root-caused
+
+v0.2.44 (main `464a7bde8`, engine 0.1.96) measured ~5% lower TG than the 0.2.37 daily on
+the Q8XL tier bench (full tier in strata-migration.md §12). Root cause found the same day:
+commit `d9725c33f` dropped `STRATA_PCIE_SIDE=1` from the gfx103 defaults; restoring it
+brings the full tier back (TG 119.9/121.5/120.5/115.9 vs A 122.0/121.8/120.4/116.5; 16k
+no-MTP smoke 94.2 -> 99.7, and A with `PCIE_SIDE=0` drops to 94.5). No decode kernel
+changed — it is purely the default switch.
+
+Fix staged uncommitted in `~/git/strata-pcie-fix`, branch `fix/gfx103-pcie-side-default`
+(one line in engine/include/strata/core/gfx103_extra.hpp, VERIFY_ASYNC_LAUNCH/PAL_SDMA
+stay opt-in). PR not opened yet. Daily driver not restored (8080 has a bench server).
+
+Next session:
+1. Commit/build/push `fix/gfx103-pcie-side-default`, open PR to Niko1221/Strata.
+2. Add `STRATA_PCIE_SIDE=1` to `strata-q8xl-0244-envstack.json` as the workaround config.
+3. Restore daily on 8080 (`run-daily-q8xl.sh`), stop the bench server by PID.
+4. Cleanup `~/git/strata-bisect` (invalid bisect state).
+Details: strata-migration.md §13.
