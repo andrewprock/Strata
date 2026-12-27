@@ -29,6 +29,9 @@ UD-Q4_K_XL; plain 0.2.37 already does PP ~1490 / TG ~115-120 on the *heavier*
 Q8_XL, and the env stack composes on top (PP +19%, TG +2-5%). Build and record:
 `README` section "2026-12-22" below; configs `strata-daily-q8xl.json` +
 `run-daily-q8xl.sh`, exe `~/git/strata-0.2.37/build-q4lite/strata`.
+v0.2.44 pull check (12-27): main `464a7bde8` (engine 0.1.96) + env stack matches PP
+(1740/1762/1750/1711) but is ~5% lower TG at every tier (115.8/115.8/114.0/109.8);
+**not adopted, daily stays on 0.2.37**. Record: `bench/notes/strata-migration.md` §12.
 
 ## Current state (2026-12-13)
 
@@ -203,3 +206,23 @@ Run history on this card (TG 16k / 128k): 0.1.75.2 daily 100.8 / 94.8 → plain 
 119.8 / 115.2 → **0.2.37 + env stack 122.8 / 116.5**. Configs: `strata-q8xl.json` (bench),
 `strata-q8xl-0237-envstack.json` (record arm), `strata-daily-q8xl.json` (daily, now on the
 0.2.37 exe), `run-daily-q8xl.sh`.
+
+## 2026-12-27 — v0.2.44 pull: three-arm check (not adopted)
+
+Main was pulled to v0.2.44 (`464a7bde8`, engine 0.1.96) and benched against the daily
+(0.2.37 + env stack) on the same Q8XL bench config, med-of-4 (`bench_strata_tiers.py`,
+parking off, temp 0, 16k/32k/64k/128k):
+
+| arm | PP 16k / 128k | TG 16k / 128k |
+|---|---:|---:|
+| A: daily 0.2.37 + env stack (re-run) | 1747.6 / 1715.7 | 122.0 / 116.5 |
+| B: v0.2.44 bare | 1481.4 / 1477.3 | 117.7 / 107.1 |
+| C: v0.2.44 + env stack | 1740.5 / 1710.8 | 115.8 / 109.8 |
+
+PP is identical on C vs A (-0.4%) but **TG is ~5% lower at every tier** (16k 122.0 → 115.8,
+128k 116.5 → 109.8; context degradation -4.5% → -5.2%). The env stack still pays the same
+on the new main (C vs B PP +16-18%, TG +2.5% at 32k+). MTP acceptance is unchanged
+(251/304 vs 249/311 drafts accepted at 128k), so the loss is not the drafter.
+**Not adopted: daily stays on 0.2.37 + env stack.** Record: `bench/notes/strata-migration.md`
+§12. Configs `strata-q8xl-0244.json` / `strata-q8xl-0244-envstack.json`; main binary
+`~/git/Strata/build-q4lite-0244/strata`; raw passes `llm-benchmark/results/strata_tier_pass_20261227_08*/09*.json`.

@@ -844,3 +844,38 @@ Configs committed on the fork branch: `strata-daily-q8xl.json` / `run-daily-q8xl
 (daily, env stack), `strata-q8xl.json` (bench), `strata-q8xl-0237*.json` (0.2.37 arms).
 Engine binary: `~/git/strata-0.2.37/build-q4lite/strata` (gfx1030, q4_lite, HIP). Raw runs:
 `llm-benchmark/results/strata_tier_pass_20261222_*.json`.
+
+## 12. 0.2.44 pull: three-arm ladder on Qwen4-35B UD-Q8_K_XL (12-27)
+
+Upstream main was pulled to v0.2.44 (`464a7bde8`, engine 0.1.96). Three-arm ladder against
+the current daily (`7c98495a3` = v0.2.37, engine 0.1.89 + env stack), same Q8XL bench
+config, parking off, med-of-4 (`bench_strata_tiers.py`, 16k/32k/64k/128k, temp 0):
+
+| tier | A: 0.2.37 + env stack (re-run) PP/TG | B: v0.2.44 main bare PP/TG | C: v0.2.44 main + env stack PP/TG |
+|---|---:|---:|---:|
+| 16k | 1747.6 / 122.0 | 1481.4 / 117.7 | 1740.5 / 115.8 |
+| 32k | 1771.8 / 121.8 | 1487.5 / 112.9 | 1761.8 / 115.8 |
+| 64k | 1746.7 / 120.4 | 1495.8 / 111.1 | 1750.0 / 114.0 |
+| 128k | 1715.7 / 116.5 | 1477.3 / 107.1 | 1710.8 / 109.8 |
+
+- Arm A reproduced the 12-22 record (PP 1754/1778/1762/1719, TG 122.8/123.1/121.8/116.5),
+  so the day is comparable.
+- Env stack on v0.2.44 still pays the same: C vs B PP +15.8 .. +18.4%, TG +2.5% (32k+),
+  16k -1.6%.
+- **v0.2.44 is not a TG win**: C vs A PP equal (-0.6 .. +0.2%), TG -4.9 .. -5.8% at every
+  tier. Bare B is also below the 0.2.37 bare record (PP ~1490 both; TG 16k 119.8 → 117.7,
+  128k 115.2 → 107.1; context degradation -4.5% → -9.0%). MTP acceptance is similar
+  (251/304 vs 249/311 drafts accepted at 128k), so the loss is not the drafter.
+- Decision: **stay on v0.2.37 + env stack**; v0.2.44 not promoted. F-2 does not cherry-pick
+  onto the new prefill (3 conflicts) and was not ported; the 0.2.37 daily runs zero local
+  patches. If upstream TG matters later: bisect the 333 commits `7c98495a3..464a7bde8` in the
+  decode lane (the decode kernels did not change; candidates are draft_policy #11211 and
+  the prefill/staging work), or re-test when main moves.
+
+Build (main v0.2.44): `cmake -S engine -B build-q4lite-0244 -G Ninja -DCMAKE_BUILD_TYPE=Release
+-DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DSTRATA_GEOMETRY=q4_lite
+-DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_HIP_ARCHITECTURES=gfx1030` in `~/git/Strata`
+(`strata 0.1.96`, md5 `1fe381addaec8cadcb14d76f1e6b2635`). Configs: `strata-q8xl-0244.json`
+(bare), `strata-q8xl-0244-envstack.json` (env stack) — the 0.2.37 arm configs with the exe
+swapped. Raw runs: `llm-benchmark/results/strata_tier_pass_20261227_0839..0846.json` (A),
+`..._0851..0900.json` (B), `..._0905..0913.json` (C).
